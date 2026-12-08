@@ -1,0 +1,559 @@
+// پنجره تنظیمات SabzSignal Pro v2.7.0 | sabztraders
+document.addEventListener("DOMContentLoaded", () => {
+  "use strict";
+
+  const ids = [
+    "enabled",
+    "autoTrade",
+    "tradeAmount",
+
+    "sizingEnabled",
+    "sizeBalance",
+    "sizeMin",
+    "sizeMax",
+    "sizeRisk",
+
+    "martinEnabled",
+    "martinMultiplier",
+    "martinMaxSteps",
+
+    "autoSwitchSymbol",
+    "autoSwitchMinPayout",
+    "autoSwitchMinSeconds",
+    "autoSwitchRejects"
+  ];
+
+  const elements = {};
+
+  for (const id of ids) {
+    elements[id] = document.getElementById(id);
+  }
+
+  const status = document.getElementById("status");
+  const resetStats = document.getElementById("resetStats");
+  const resetMartin = document.getElementById("resetMartin");
+  const switchNow = document.getElementById("switchNow");
+  const refreshPage = document.getElementById("refreshPage");
+
+  const defaults = {
+    enabled: false,
+    autoTrade: false,
+    tradeAmount: 1,
+
+    sizingEnabled: false,
+    sizeBalance: 1000,
+    sizeMin: 1,
+    sizeMax: 100,
+    sizeRisk: 10,
+
+    martinEnabled: false,
+    martinMultiplier: 2,
+    martinMaxSteps: 3,
+
+    autoSwitchSymbol: false,
+    autoSwitchMinPayout: 70,
+    autoSwitchMinSeconds: 90,
+    autoSwitchRejects: 12
+  };
+
+  function finite(value, fallback) {
+    const number = Number(value);
+
+    return Number.isFinite(number)
+      ? number
+      : fallback;
+  }
+
+  function showStatus(message, type) {
+    status.textContent = message || "";
+    status.className = "status" + (type ? " " + type : "");
+
+    clearTimeout(showStatus.timer);
+
+    showStatus.timer = setTimeout(() => {
+      status.textContent = "";
+      status.className = "status";
+    }, 2500);
+  }
+
+  function queryActiveTab(callback) {
+    chrome.tabs.query(
+      {
+        active: true,
+        currentWindow: true
+      },
+      (tabs) => {
+        if (chrome.runtime.lastError) {
+          showStatus(chrome.runtime.lastError.message, "error");
+          return;
+        }
+
+        const tab = tabs && tabs[0];
+
+        if (!tab || !tab.id) {
+          showStatus("تب فعال پیدا نشد", "error");
+          return;
+        }
+
+        callback(tab);
+      }
+    );
+  }
+
+  function sendToActiveTab(message, callback) {
+    queryActiveTab((tab) => {
+      chrome.tabs.sendMessage(
+        tab.id,
+        message,
+        (response) => {
+          if (chrome.runtime.lastError) {
+            showStatus(
+              "صفحه معاملاتی در دسترس نیست",
+              "error"
+            );
+
+            return;
+          }
+
+          if (typeof callback === "function") {
+            callback(response);
+          }
+        }
+      );
+    });
+  }
+
+  function numericValue(id, fallback, minimum, maximum) {
+    const element = elements[id];
+    let value = finite(element.value, fallback);
+
+    if (minimum !== undefined) {
+      value = Math.max(minimum, value);
+    }
+
+    if (maximum !== undefined) {
+      value = Math.min(maximum, value);
+    }
+
+    element.value = String(value);
+    return value;
+  }
+
+  function collectSettings() {
+    const sizeMin = numericValue("sizeMin", 1, 1);
+    const sizeMax = Math.max(
+      sizeMin,
+      numericValue("sizeMax", 100, 1)
+    );
+
+    elements.sizeMax.value = String(sizeMax);
+
+    return {
+      enabled: elements.enabled.checked,
+      autoTrade: elements.autoTrade.checked,
+
+      tradeAmount: numericValue(
+        "tradeAmount",
+        1,
+        1
+      ),
+
+      sizingEnabled: elements.sizingEnabled.checked,
+
+      sizeBalance: numericValue(
+        "sizeBalance",
+        1000,
+        1
+      ),
+
+      sizeMin,
+      sizeMax,
+
+      sizeRisk: numericValue(
+        "sizeRisk",
+        10,
+        1,
+        100
+      ),
+
+      martinEnabled: elements.martinEnabled.checked,
+
+      martinMultiplier: numericValue(
+        "martinMultiplier",
+        2,
+        1.1,
+        10
+      ),
+
+      martinMaxSteps: Math.round(
+        numericValue(
+          "martinMaxSteps",
+          3,
+          1,
+          10
+        )
+      ),
+
+      autoSwitchSymbol: elements.autoSwitchSymbol.checked,
+
+      autoSwitchMinPayout: numericValue(
+        "autoSwitchMinPayout",
+        70,
+        0,
+        100
+      ),
+
+      autoSwitchMinSeconds: numericValue(
+        "autoSwitchMinSeconds",
+        90,
+        15
+      ),
+
+      autoSwitchRejects: Math.round(
+        numericValue(
+          "autoSwitchRejects",
+          12,
+          2
+        )
+      )
+    };
+  }
+
+  function saveSettings(message) {
+    const values = collectSettings();
+
+    if (values.autoTrade && values.tradeAmount <= 0) {
+      elements.autoTrade.checked = false;
+      values.autoTrade = false;
+
+      showStatus("ابتدا مبلغ معتبر وارد کن", "error");
+    }
+
+    chrome.storage.local.set(
+      values,
+      () => {
+        if (chrome.runtime.lastError) {
+          showStatus(
+            "ذخیره تنظیمات ناموفق بود",
+            "error"
+          );
+
+          return;
+        }
+
+        showStatus(
+          message || "تنظیمات ذخیره شد",
+          "ok"
+        );
+      }
+    );
+  }
+
+  chrome.storage.local.get(
+    defaults,
+    (settings) => {
+      if (chrome.runtime.lastError) {
+        showStatus(
+          "خواندن تنظیمات ناموفق بود",
+          "error"
+        );
+
+        return;
+      }
+
+      elements.enabled.checked =
+        Boolean(settings.enabled);
+
+      elements.autoTrade.checked =
+        Boolean(settings.autoTrade);
+
+      elements.tradeAmount.value =
+        String(
+          Math.max(
+            1,
+            finite(
+              settings.tradeAmount,
+              1
+            )
+          )
+        );
+
+      elements.sizingEnabled.checked =
+        Boolean(
+          settings.sizingEnabled
+        );
+
+      elements.sizeBalance.value =
+        String(
+          Math.max(
+            1,
+            finite(
+              settings.sizeBalance,
+              1000
+            )
+          )
+        );
+
+      elements.sizeMin.value =
+        String(
+          Math.max(
+            1,
+            finite(
+              settings.sizeMin,
+              1
+            )
+          )
+        );
+
+      elements.sizeMax.value =
+        String(
+          Math.max(
+            finite(
+              settings.sizeMin,
+              1
+            ),
+            finite(
+              settings.sizeMax,
+              100
+            )
+          )
+        );
+
+      elements.sizeRisk.value =
+        String(
+          Math.max(
+            1,
+            Math.min(
+              100,
+              finite(
+                settings.sizeRisk,
+                10
+              )
+            )
+          )
+        );
+
+      elements.martinEnabled.checked =
+        Boolean(
+          settings.martinEnabled
+        );
+
+      elements.martinMultiplier.value =
+        String(
+          Math.max(
+            1.1,
+            finite(
+              settings.martinMultiplier,
+              2
+            )
+          )
+        );
+
+      elements.martinMaxSteps.value =
+        String(
+          Math.max(
+            1,
+            Math.round(
+              finite(
+                settings.martinMaxSteps,
+                3
+              )
+            )
+          )
+        );
+
+      elements.autoSwitchSymbol.checked =
+        Boolean(
+          settings.autoSwitchSymbol
+        );
+
+      elements.autoSwitchMinPayout.value =
+        String(
+          Math.max(
+            0,
+            Math.min(
+              100,
+              finite(
+                settings.autoSwitchMinPayout,
+                70
+              )
+            )
+          )
+        );
+
+      elements.autoSwitchMinSeconds.value =
+        String(
+          Math.max(
+            15,
+            finite(
+              settings.autoSwitchMinSeconds,
+              90
+            )
+          )
+        );
+
+      elements.autoSwitchRejects.value =
+        String(
+          Math.max(
+            2,
+            Math.round(
+              finite(
+                settings.autoSwitchRejects,
+                12
+              )
+            )
+          )
+        );
+    }
+  );
+
+  for (const id of ids) {
+    const element = elements[id];
+
+    if (!element) {
+      continue;
+    }
+
+    if (element.type === "checkbox") {
+      element.addEventListener("change", () => {
+        if (
+          id === "autoTrade" &&
+          element.checked &&
+          finite(
+            elements.tradeAmount.value,
+            0
+          ) <= 0
+        ) {
+          element.checked = false;
+
+          showStatus(
+            "مبلغ معامله معتبر نیست",
+            "error"
+          );
+
+          return;
+        }
+
+        saveSettings();
+      });
+    } else {
+      element.addEventListener("change", () => {
+        saveSettings();
+      });
+
+      element.addEventListener("blur", () => {
+        saveSettings();
+      });
+
+      element.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          element.blur();
+        }
+      });
+    }
+  }
+
+  resetStats.addEventListener("click", () => {
+    chrome.storage.local.set(
+      {
+        aspWins: 0,
+        aspLosses: 0,
+        aspDraws: 0
+      },
+      () => {
+        sendToActiveTab(
+          {
+            type: "ASP_RESET_STATS"
+          },
+          () => {
+            showStatus(
+              "آمار ریست شد",
+              "ok"
+            );
+          }
+        );
+      }
+    );
+  });
+
+  resetMartin.addEventListener("click", () => {
+    chrome.storage.local.set(
+      {
+        martinStep: 0,
+        martinCurrentAmount: null,
+        martinBaseAmount: null
+      },
+      () => {
+        sendToActiveTab(
+          {
+            type: "ASP_RESET_MARTIN"
+          },
+          () => {
+            showStatus(
+              "مارتینگل ریست شد",
+              "ok"
+            );
+          }
+        );
+      }
+    );
+  });
+
+  switchNow.addEventListener("click", () => {
+    switchNow.disabled = true;
+
+    sendToActiveTab(
+      {
+        type: "ASP_SWITCH_SYMBOL_NOW"
+      },
+      (response) => {
+        switchNow.disabled = false;
+
+        showStatus(
+          response && response.ok
+            ? "درخواست تعویض ارسال شد"
+            : "تعویض نماد ناموفق بود",
+          response && response.ok
+            ? "ok"
+            : "error"
+        );
+      }
+    );
+
+    setTimeout(() => {
+      switchNow.disabled = false;
+    }, 3000);
+  });
+
+  refreshPage.addEventListener("click", () => {
+    queryActiveTab((tab) => {
+      chrome.tabs.reload(
+        tab.id,
+        {
+          bypassCache: true
+        },
+        () => {
+          if (chrome.runtime.lastError) {
+            showStatus(
+              "بازخوانی صفحه ناموفق بود",
+              "error"
+            );
+
+            return;
+          }
+
+          showStatus(
+            "صفحه بازخوانی شد",
+            "ok"
+          );
+
+          setTimeout(() => {
+            window.close();
+          }, 600);
+        }
+      );
+    });
+  });
+
+  console.log("[SabzSignal] popup v2.7.0 loaded");
+});

@@ -1,0 +1,87 @@
+{
+  "manifest_version": 3,
+  "name": "SabzSignal Pro",
+  "short_name": "SabzSignal",
+  "version": "2.7.0",
+  "description": "سیستم تحلیل تکنیکال، تولید سیگنال و اجرای کنترل‌شده معامله برای TradingView و Pocket Option.",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "*://*.tradingview.com/*",
+    "*://tradingview.com/*",
+    "*://*.pocketoption.com/*",
+    "*://pocketoption.com/*",
+    "*://*.pocketoption.app/*",
+    "*://pocketoption.app/*",
+    "*://*.po.market/*",
+    "*://po.market/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "SabzSignal Pro"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.tradingview.com/*",
+        "*://tradingview.com/*",
+        "*://*.pocketoption.com/*",
+        "*://pocketoption.com/*",
+        "*://*.pocketoption.app/*",
+        "*://pocketoption.app/*",
+        "*://*.po.market/*",
+        "*://po.market/*"
+      ],
+      "js": [
+        "content/ws-hook.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.tradingview.com/*",
+        "*://tradingview.com/*"
+      ],
+      "js": [
+        "config/selectors.js",
+        "core/engine.js",
+        "content/overlay.js",
+        "content/tv-bridge.js",
+        "content/inject.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.pocketoption.com/*",
+        "*://pocketoption.com/*",
+        "*://*.pocketoption.app/*",
+        "*://pocketoption.app/*",
+        "*://*.po.market/*",
+        "*://po.market/*"
+      ],
+      "js": [
+        "config/selectors.js",
+        "core/engine.js",
+        "content/overlay.js",
+        "content/po-bridge.js",
+        "content/inject.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

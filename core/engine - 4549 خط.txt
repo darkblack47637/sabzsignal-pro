@@ -1,0 +1,4549 @@
+// موتور تحلیل SabzSignal Pro v2.7.0 | sabztraders
+// هماهنگ با config/selectors.js و po-bridge.js v2.7.0
+//
+// اصلاحات نسخه 2.7.0:
+// 1) کمبود کندل هرگز LOW_VOLATILITY نمی‌شود؛ فقط waiting برمی‌گردد
+// 2) خروجی waiting شامل have/need واقعی برای شمارنده رابط کاربری است
+// 3) warmupReady مشخص می‌کند موتور برای سیگنال و تعویض آماده است یا نه
+// 4) بررسی نوسان فقط بعد از آماده‌شدن داده انجام می‌شود
+// 5) باقی منطق تحلیل، شکست، سطوح و انقضا حفظ شده است
+(function () {
+  "use strict";
+
+  if (
+    !window.ASP_CONFIG ||
+    !window.ASP_CONFIG.engine
+  ) {
+    console.error(
+      "[SabzSignal] engine config missing"
+    );
+    return;
+  }
+
+  const C = window.ASP_CONFIG.engine;
+
+  const BRK = (
+    window.ASP_BREAK_STATE =
+      window.ASP_BREAK_STATE || {
+        key: "",
+        side: null,
+        level: null,
+        candleTime: 0,
+        startedAt: 0,
+        bars: 0,
+        retested: false
+      }
+  );
+
+  // ==================================================
+  // ابزارهای پایه
+  // ==================================================
+
+  function fin(value, fallback) {
+    if (fallback === undefined) {
+      fallback = 0;
+    }
+
+    const number = Number(value);
+
+    return Number.isFinite(number)
+      ? number
+      : fallback;
+  }
+
+  function positive(value, fallback) {
+    const number = fin(value, fallback);
+
+    return number > 0
+      ? number
+      : fallback;
+  }
+
+  function clamp(value, minimum, maximum) {
+    return Math.max(
+      minimum,
+      Math.min(maximum, value)
+    );
+  }
+
+  function avg(values) {
+    if (
+      !Array.isArray(values) ||
+      values.length === 0
+    ) {
+      return 0;
+    }
+
+    let sum = 0;
+
+    for (
+      let index = 0;
+      index < values.length;
+      index += 1
+    ) {
+      sum += fin(values[index], 0);
+    }
+
+    return sum / values.length;
+  }
+
+  function last(values) {
+    return (
+      Array.isArray(values) &&
+      values.length
+    )
+      ? values[values.length - 1]
+      : null;
+  }
+
+  function body(candle) {
+    if (!candle) {
+      return 0;
+    }
+
+    return Math.abs(
+      fin(candle.close) -
+      fin(candle.open)
+    );
+  }
+
+  function range(candle) {
+    if (!candle) {
+      return 1e-12;
+    }
+
+    return Math.max(
+      1e-12,
+      fin(candle.high) -
+      fin(candle.low)
+    );
+  }
+
+  function isBull(candle) {
+    return (
+      candle &&
+      fin(candle.close) >
+        fin(candle.open)
+    );
+  }
+
+  function isBear(candle) {
+    return (
+      candle &&
+      fin(candle.close) <
+        fin(candle.open)
+    );
+  }
+
+  function candleTime(candle) {
+    return fin(
+      candle && candle.time,
+      0
+    );
+  }
+
+  function validCandle(candle) {
+    if (!candle) {
+      return false;
+    }
+
+    const open = Number(candle.open);
+    const high = Number(candle.high);
+    const low = Number(candle.low);
+    const close = Number(candle.close);
+
+    if (
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      return false;
+    }
+
+    if (
+      high < low ||
+      high < open ||
+      high < close ||
+      low > open ||
+      low > close
+    ) {
+      return false;
+    }
+
+    return true;
+  }
+
+  function cleanCandles(candles) {
+    if (!Array.isArray(candles)) {
+      return [];
+    }
+
+    const output = [];
+    let previousTime = -Infinity;
+
+    for (
+      let index = 0;
+      index < candles.length;
+      index += 1
+    ) {
+      const candle = candles[index];
+
+      if (!validCandle(candle)) {
+        continue;
+      }
+
+      const time = candleTime(candle);
+
+      if (
+        time > 0 &&
+        time < previousTime
+      ) {
+        continue;
+      }
+
+      if (
+        output.length &&
+        time > 0 &&
+        time === candleTime(
+          output[output.length - 1]
+        )
+      ) {
+        output[output.length - 1] = {
+          time,
+          open: fin(candle.open),
+          high: fin(candle.high),
+          low: fin(candle.low),
+          close: fin(candle.close)
+        };
+
+        continue;
+      }
+
+      output.push({
+        time,
+        open: fin(candle.open),
+        high: fin(candle.high),
+        low: fin(candle.low),
+        close: fin(candle.close)
+      });
+
+      if (time > 0) {
+        previousTime = time;
+      }
+    }
+
+    return output;
+  }
+
+  // ==================================================
+  // اندیکاتورها
+  // ==================================================
+
+  function ema(values, period) {
+    if (
+      !Array.isArray(values) ||
+      values.length === 0
+    ) {
+      return [];
+    }
+
+    const safePeriod = Math.max(
+      1,
+      Math.round(
+        positive(period, 1)
+      )
+    );
+
+    const multiplier =
+      2 / (safePeriod + 1);
+
+    let previous = fin(values[0]);
+    const output = [previous];
+
+    for (
+      let index = 1;
+      index < values.length;
+      index += 1
+    ) {
+      previous =
+        fin(values[index]) *
+          multiplier +
+        previous *
+          (1 - multiplier);
+
+      output.push(previous);
+    }
+
+    return output;
+  }
+
+  function smaLast(values, period) {
+    const safePeriod = Math.max(
+      1,
+      Math.round(
+        positive(period, 1)
+      )
+    );
+
+    if (
+      !Array.isArray(values) ||
+      values.length < safePeriod
+    ) {
+      return null;
+    }
+
+    return avg(
+      values.slice(-safePeriod)
+    );
+  }
+
+  function rsi(closes, period) {
+    const safePeriod = Math.max(
+      1,
+      Math.round(
+        positive(period, 14)
+      )
+    );
+
+    if (
+      !Array.isArray(closes) ||
+      closes.length <= safePeriod
+    ) {
+      return null;
+    }
+
+    let gain = 0;
+    let loss = 0;
+
+    for (
+      let index = 1;
+      index <= safePeriod;
+      index += 1
+    ) {
+      const difference =
+        fin(closes[index]) -
+        fin(closes[index - 1]);
+
+      if (difference >= 0) {
+        gain += difference;
+      } else {
+        loss -= difference;
+      }
+    }
+
+    gain /= safePeriod;
+    loss /= safePeriod;
+
+    for (
+      let index = safePeriod + 1;
+      index < closes.length;
+      index += 1
+    ) {
+      const difference =
+        fin(closes[index]) -
+        fin(closes[index - 1]);
+
+      gain =
+        (
+          gain *
+            (safePeriod - 1) +
+          (
+            difference > 0
+              ? difference
+              : 0
+          )
+        ) / safePeriod;
+
+      loss =
+        (
+          loss *
+            (safePeriod - 1) +
+          (
+            difference < 0
+              ? -difference
+              : 0
+          )
+        ) / safePeriod;
+    }
+
+    if (loss === 0) {
+      return 100;
+    }
+
+    return (
+      100 -
+      100 /
+        (
+          1 +
+          gain / loss
+        )
+    );
+  }
+
+  function stoch(
+    candles,
+    kPeriod,
+    dPeriod
+  ) {
+    const safeK = Math.max(
+      2,
+      Math.round(
+        positive(kPeriod, 14)
+      )
+    );
+
+    const safeD = Math.max(
+      1,
+      Math.round(
+        positive(dPeriod, 3)
+      )
+    );
+
+    if (
+      !Array.isArray(candles) ||
+      candles.length <
+        safeK + safeD
+    ) {
+      return null;
+    }
+
+    const values = [];
+
+    for (
+      let index = safeK - 1;
+      index < candles.length;
+      index += 1
+    ) {
+      let high = -Infinity;
+      let low = Infinity;
+
+      for (
+        let sourceIndex =
+          index - safeK + 1;
+        sourceIndex <= index;
+        sourceIndex += 1
+      ) {
+        high = Math.max(
+          high,
+          fin(
+            candles[sourceIndex].high
+          )
+        );
+
+        low = Math.min(
+          low,
+          fin(
+            candles[sourceIndex].low
+          )
+        );
+      }
+
+      const width = high - low;
+
+      values.push(
+        width === 0
+          ? 50
+          : (
+              (
+                fin(
+                  candles[index].close
+                ) - low
+              ) / width
+            ) * 100
+      );
+    }
+
+    return {
+      k: last(values),
+      d: avg(
+        values.slice(-safeD)
+      ),
+      prevK:
+        values.length > 1
+          ? values[
+              values.length - 2
+            ]
+          : null
+    };
+  }
+
+  function macd(closes) {
+    if (
+      !Array.isArray(closes) ||
+      closes.length === 0
+    ) {
+      return null;
+    }
+
+    const fast = ema(
+      closes,
+      C.macdFast
+    );
+
+    const slow = ema(
+      closes,
+      C.macdSlow
+    );
+
+    const line = closes.map(
+      (_, index) =>
+        fin(fast[index]) -
+        fin(slow[index])
+    );
+
+    const signal = ema(
+      line,
+      C.macdSignal
+    );
+
+    const histogram = line.map(
+      (value, index) =>
+        value -
+        fin(signal[index])
+    );
+
+    return {
+      line: last(line),
+      signal: last(signal),
+      hist: last(histogram),
+      prevHist:
+        histogram.length > 1
+          ? histogram[
+              histogram.length - 2
+            ]
+          : 0
+    };
+  }
+
+  function trueRanges(candles) {
+    const output = [];
+
+    if (
+      !Array.isArray(candles) ||
+      candles.length < 2
+    ) {
+      return output;
+    }
+
+    for (
+      let index = 1;
+      index < candles.length;
+      index += 1
+    ) {
+      const high = fin(
+        candles[index].high
+      );
+
+      const low = fin(
+        candles[index].low
+      );
+
+      const previousClose = fin(
+        candles[index - 1].close
+      );
+
+      output.push(
+        Math.max(
+          high - low,
+          Math.abs(
+            high - previousClose
+          ),
+          Math.abs(
+            low - previousClose
+          )
+        )
+      );
+    }
+
+    return output;
+  }
+
+  function atr(candles, period) {
+    const safePeriod = Math.max(
+      1,
+      Math.round(
+        positive(period, 14)
+      )
+    );
+
+    if (
+      !Array.isArray(candles) ||
+      candles.length <= safePeriod
+    ) {
+      return null;
+    }
+
+    const values =
+      trueRanges(candles).slice(
+        -safePeriod
+      );
+
+    return values.length
+      ? avg(values)
+      : null;
+  }
+
+  function adx(candles, period) {
+    const safePeriod = Math.max(
+      2,
+      Math.round(
+        positive(period, 14)
+      )
+    );
+
+    if (
+      !Array.isArray(candles) ||
+      candles.length <=
+        safePeriod * 2 + 1
+    ) {
+      return null;
+    }
+
+    const plusDM = [];
+    const minusDM = [];
+    const trueRange = [];
+
+    for (
+      let index = 1;
+      index < candles.length;
+      index += 1
+    ) {
+      const up =
+        fin(candles[index].high) -
+        fin(
+          candles[index - 1].high
+        );
+
+      const down =
+        fin(
+          candles[index - 1].low
+        ) -
+        fin(candles[index].low);
+
+      plusDM.push(
+        up > down && up > 0
+          ? up
+          : 0
+      );
+
+      minusDM.push(
+        down > up && down > 0
+          ? down
+          : 0
+      );
+
+      trueRange.push(
+        Math.max(
+          fin(candles[index].high) -
+            fin(candles[index].low),
+
+          Math.abs(
+            fin(
+              candles[index].high
+            ) -
+            fin(
+              candles[
+                index - 1
+              ].close
+            )
+          ),
+
+          Math.abs(
+            fin(
+              candles[index].low
+            ) -
+            fin(
+              candles[
+                index - 1
+              ].close
+            )
+          )
+        )
+      );
+    }
+
+    function smooth(values) {
+      if (
+        values.length <
+        safePeriod
+      ) {
+        return [];
+      }
+
+      let sum = 0;
+
+      for (
+        let index = 0;
+        index < safePeriod;
+        index += 1
+      ) {
+        sum += fin(values[index]);
+      }
+
+      const output = [sum];
+
+      for (
+        let index = safePeriod;
+        index < values.length;
+        index += 1
+      ) {
+        sum =
+          sum -
+          sum / safePeriod +
+          fin(values[index]);
+
+        output.push(sum);
+      }
+
+      return output;
+    }
+
+    const trSmooth =
+      smooth(trueRange);
+
+    const plusSmooth =
+      smooth(plusDM);
+
+    const minusSmooth =
+      smooth(minusDM);
+
+    if (!trSmooth.length) {
+      return null;
+    }
+
+    const dx = [];
+
+    for (
+      let index = 0;
+      index < trSmooth.length;
+      index += 1
+    ) {
+      const trValue =
+        fin(trSmooth[index]);
+
+      const plus =
+        trValue === 0
+          ? 0
+          : (
+              100 *
+              fin(
+                plusSmooth[index]
+              )
+            ) / trValue;
+
+      const minus =
+        trValue === 0
+          ? 0
+          : (
+              100 *
+              fin(
+                minusSmooth[index]
+              )
+            ) / trValue;
+
+      dx.push(
+        (
+          100 *
+          Math.abs(plus - minus)
+        ) /
+          (plus + minus || 1)
+      );
+    }
+
+    return {
+      adx: avg(
+        dx.slice(-safePeriod)
+      ),
+
+      plusDI:
+        (
+          100 *
+          fin(last(plusSmooth))
+        ) /
+        (fin(last(trSmooth)) || 1),
+
+      minusDI:
+        (
+          100 *
+          fin(last(minusSmooth))
+        ) /
+        (fin(last(trSmooth)) || 1)
+    };
+  }
+
+  function bollinger(
+    closes,
+    period,
+    multiplier
+  ) {
+    const safePeriod = Math.max(
+      2,
+      Math.round(
+        positive(period, 20)
+      )
+    );
+
+    const safeMultiplier =
+      positive(multiplier, 2);
+
+    if (
+      !Array.isArray(closes) ||
+      closes.length < safePeriod
+    ) {
+      return null;
+    }
+
+    const values =
+      closes.slice(-safePeriod);
+
+    const middle = avg(values);
+
+    const variance = avg(
+      values.map(
+        (value) =>
+          (
+            fin(value) -
+            middle
+          ) *
+          (
+            fin(value) -
+            middle
+          )
+      )
+    );
+
+    const deviation =
+      Math.sqrt(variance);
+
+    return {
+      upper:
+        middle +
+        safeMultiplier *
+          deviation,
+
+      middle,
+
+      lower:
+        middle -
+        safeMultiplier *
+          deviation,
+
+      widthPct:
+        middle === 0
+          ? 0
+          : (
+              2 *
+              safeMultiplier *
+              deviation
+            ) / Math.abs(middle)
+    };
+  }
+
+  function ichimoku(candles) {
+    const senkouB = Math.max(
+      2,
+      Math.round(
+        positive(
+          C.ichiSenkouB,
+          52
+        )
+      )
+    );
+
+    if (
+      !Array.isArray(candles) ||
+      candles.length < senkouB
+    ) {
+      return null;
+    }
+
+    function midpoint(period) {
+      const safePeriod = Math.max(
+        2,
+        Math.round(
+          positive(period, 2)
+        )
+      );
+
+      const values =
+        candles.slice(-safePeriod);
+
+      let high = -Infinity;
+      let low = Infinity;
+
+      for (
+        let index = 0;
+        index < values.length;
+        index += 1
+      ) {
+        high = Math.max(
+          high,
+          fin(values[index].high)
+        );
+
+        low = Math.min(
+          low,
+          fin(values[index].low)
+        );
+      }
+
+      return (high + low) / 2;
+    }
+
+    const tenkan = midpoint(
+      C.ichiTenkan
+    );
+
+    const kijun = midpoint(
+      C.ichiKijun
+    );
+
+    const spanA =
+      (tenkan + kijun) / 2;
+
+    const spanB = midpoint(
+      C.ichiSenkouB
+    );
+
+    const top = Math.max(
+      spanA,
+      spanB
+    );
+
+    const bottom = Math.min(
+      spanA,
+      spanB
+    );
+
+    const price = fin(
+      last(candles).close
+    );
+
+    let state = "داخل ابر";
+
+    if (price > top) {
+      state = "بالای ابر";
+    } else if (price < bottom) {
+      state = "زیر ابر";
+    }
+
+    return {
+      tenkan,
+      kijun,
+      spanA,
+      spanB,
+      top,
+      bottom,
+      state
+    };
+  }
+
+  function regression(
+    candles,
+    lookback
+  ) {
+    const safeLookback = Math.max(
+      10,
+      Math.round(
+        positive(lookback, 60)
+      )
+    );
+
+    const values =
+      candles.slice(-safeLookback);
+
+    const length = values.length;
+
+    if (length < 10) {
+      return null;
+    }
+
+    let sumX = 0;
+    let sumY = 0;
+    let sumXY = 0;
+    let sumXX = 0;
+
+    for (
+      let index = 0;
+      index < length;
+      index += 1
+    ) {
+      const value = fin(
+        values[index].close
+      );
+
+      sumX += index;
+      sumY += value;
+      sumXY += index * value;
+      sumXX += index * index;
+    }
+
+    const denominator =
+      length * sumXX -
+      sumX * sumX;
+
+    if (denominator === 0) {
+      return null;
+    }
+
+    const slope =
+      (
+        length * sumXY -
+        sumX * sumY
+      ) / denominator;
+
+    const intercept =
+      (
+        sumY -
+        slope * sumX
+      ) / length;
+
+    let maximumUp = 0;
+    let maximumDown = 0;
+
+    for (
+      let index = 0;
+      index < length;
+      index += 1
+    ) {
+      const fitted =
+        slope * index +
+        intercept;
+
+      maximumUp = Math.max(
+        maximumUp,
+        fin(values[index].high) -
+          fitted
+      );
+
+      maximumDown = Math.max(
+        maximumDown,
+        fitted -
+          fin(values[index].low)
+      );
+    }
+
+    const fittedLast =
+      slope * (length - 1) +
+      intercept;
+
+    const upper =
+      fittedLast + maximumUp;
+
+    const lower =
+      fittedLast - maximumDown;
+
+    const price = fin(
+      last(values).close
+    );
+
+    const width = Math.max(
+      1e-12,
+      upper - lower
+    );
+
+    return {
+      slope,
+
+      dir:
+        slope > 0
+          ? 1
+          : slope < 0
+            ? -1
+            : 0,
+
+      pos: clamp(
+        (
+          (price - lower) /
+          width
+        ) * 100,
+        0,
+        100
+      ),
+
+      upper,
+      lower,
+      mid: fittedLast
+    };
+  }
+
+  // ==================================================
+  // ساختار بازار
+  // ==================================================
+
+  function swings(
+    candles,
+    leftRight
+  ) {
+    const radius = Math.max(
+      1,
+      Math.round(
+        positive(leftRight, 2)
+      )
+    );
+
+    const highs = [];
+    const lows = [];
+
+    for (
+      let index = radius;
+      index <
+        candles.length - radius;
+      index += 1
+    ) {
+      let isHigh = true;
+      let isLow = true;
+
+      for (
+        let compareIndex =
+          index - radius;
+        compareIndex <=
+          index + radius;
+        compareIndex += 1
+      ) {
+        if (
+          compareIndex === index
+        ) {
+          continue;
+        }
+
+        if (
+          fin(
+            candles[
+              compareIndex
+            ].high
+          ) >=
+          fin(
+            candles[index].high
+          )
+        ) {
+          isHigh = false;
+        }
+
+        if (
+          fin(
+            candles[
+              compareIndex
+            ].low
+          ) <=
+          fin(
+            candles[index].low
+          )
+        ) {
+          isLow = false;
+        }
+      }
+
+      if (isHigh) {
+        highs.push({
+          i: index,
+          price: fin(
+            candles[index].high
+          )
+        });
+      }
+
+      if (isLow) {
+        lows.push({
+          i: index,
+          price: fin(
+            candles[index].low
+          )
+        });
+      }
+    }
+
+    return {
+      highs,
+      lows
+    };
+  }
+
+  function structureOf(candles) {
+    const lookback = Math.max(
+      10,
+      Math.round(
+        positive(
+          C.structureLookback,
+          20
+        )
+      )
+    );
+
+    const values = candles.slice(
+      -lookback * 2
+    );
+
+    const swingData =
+      swings(values, 2);
+
+    const highs =
+      swingData.highs.slice(-2);
+
+    const lows =
+      swingData.lows.slice(-2);
+
+    if (
+      highs.length < 2 ||
+      lows.length < 2
+    ) {
+      return {
+        dir: 0,
+        text:
+          "ساختار هنوز مشخص نشده"
+      };
+    }
+
+    const higherHigh =
+      highs[1].price >
+      highs[0].price;
+
+    const higherLow =
+      lows[1].price >
+      lows[0].price;
+
+    const lowerHigh =
+      highs[1].price <
+      highs[0].price;
+
+    const lowerLow =
+      lows[1].price <
+      lows[0].price;
+
+    if (
+      higherHigh &&
+      higherLow
+    ) {
+      return {
+        dir: 1,
+        text:
+          "سقف و کف بالاتر"
+      };
+    }
+
+    if (
+      lowerHigh &&
+      lowerLow
+    ) {
+      return {
+        dir: -1,
+        text:
+          "سقف و کف پایین‌تر"
+      };
+    }
+
+    if (
+      higherHigh &&
+      lowerLow
+    ) {
+      return {
+        dir: 0,
+        text:
+          "دامنه در حال گسترش"
+      };
+    }
+
+    return {
+      dir: 0,
+      text: "ساختار نامنظم"
+    };
+  }
+
+  function efficiency(
+    candles,
+    lookback
+  ) {
+    const safeLookback = Math.max(
+      3,
+      Math.round(
+        positive(lookback, 20)
+      )
+    );
+
+    const values =
+      candles.slice(-safeLookback);
+
+    if (values.length < 3) {
+      return 0;
+    }
+
+    const net = Math.abs(
+      fin(last(values).close) -
+      fin(values[0].close)
+    );
+
+    let path = 0;
+
+    for (
+      let index = 1;
+      index < values.length;
+      index += 1
+    ) {
+      path += Math.abs(
+        fin(values[index].close) -
+        fin(
+          values[index - 1].close
+        )
+      );
+    }
+
+    if (path <= 0) {
+      return 0;
+    }
+
+    return clamp(
+      net / path,
+      0,
+      1
+    );
+  }
+
+  // ==================================================
+  // حمایت و مقاومت
+  // ==================================================
+
+  function buildLevels(
+    candles,
+    atrValue
+  ) {
+    const lookback = Math.max(
+      20,
+      Math.round(
+        positive(
+          C.srLookback,
+          120
+        )
+      )
+    );
+
+    const values =
+      candles.slice(-lookback);
+
+    if (values.length < 8) {
+      return {
+        resistance: null,
+        support: null
+      };
+    }
+
+    const swingData =
+      swings(values, 2);
+
+    const tolerance =
+      atrValue *
+      positive(
+        C.srClusterAtr,
+        0.45
+      );
+
+    function cluster(points) {
+      const groups = [];
+
+      for (
+        let index = 0;
+        index < points.length;
+        index += 1
+      ) {
+        const point = points[index];
+        let selected = null;
+
+        for (
+          let groupIndex = 0;
+          groupIndex <
+            groups.length;
+          groupIndex += 1
+        ) {
+          const group =
+            groups[groupIndex];
+
+          if (
+            Math.abs(
+              group.price -
+              point.price
+            ) <= tolerance
+          ) {
+            selected = group;
+            break;
+          }
+        }
+
+        if (selected) {
+          if (
+            point.i -
+              selected.lastIndex >=
+            positive(
+              C.srMinTouchGap,
+              2
+            )
+          ) {
+            selected.touches += 1;
+            selected.lastIndex =
+              point.i;
+          }
+
+          selected.price =
+            (
+              selected.price *
+                selected.n +
+              point.price
+            ) /
+            (selected.n + 1);
+
+          selected.n += 1;
+        } else {
+          groups.push({
+            price: point.price,
+            touches: 1,
+            n: 1,
+            lastIndex: point.i
+          });
+        }
+      }
+
+      return groups;
+    }
+
+    const resistanceGroups =
+      cluster(swingData.highs);
+
+    const supportGroups =
+      cluster(swingData.lows);
+
+    const price = fin(
+      last(values).close
+    );
+
+    function pick(
+      groups,
+      above
+    ) {
+      let best = null;
+
+      for (
+        let index = 0;
+        index < groups.length;
+        index += 1
+      ) {
+        const group =
+          groups[index];
+
+        if (
+          above &&
+          group.price <= price
+        ) {
+          continue;
+        }
+
+        if (
+          !above &&
+          group.price >= price
+        ) {
+          continue;
+        }
+
+        if (
+          !best ||
+          Math.abs(
+            group.price - price
+          ) <
+            Math.abs(
+              best.price - price
+            )
+        ) {
+          best = group;
+        }
+      }
+
+      if (!best) {
+        return null;
+      }
+
+      const touches = Math.min(
+        best.touches,
+        positive(
+          C.srMaxCountedTouches,
+          6
+        )
+      );
+
+      let validity = "weak";
+
+      if (
+        touches >=
+        positive(
+          C.srValidTouches,
+          3
+        )
+      ) {
+        validity = "valid";
+      } else if (
+        touches >=
+        positive(
+          C.srSemiValidTouches,
+          2
+        )
+      ) {
+        validity = "semi";
+      }
+
+      return {
+        price: best.price,
+        touches,
+        validity
+      };
+    }
+
+    return {
+      resistance: pick(
+        resistanceGroups,
+        true
+      ),
+
+      support: pick(
+        supportGroups,
+        false
+      )
+    };
+  }
+
+  // ==================================================
+  // الگوهای کندل
+  // ==================================================
+
+  function candlePattern(
+    candles,
+    atrValue
+  ) {
+    const current = last(candles);
+
+    const previous =
+      candles[
+        candles.length - 2
+      ];
+
+    if (
+      !current ||
+      !previous
+    ) {
+      return {
+        dir: 0,
+        name: "—",
+        strength: 0
+      };
+    }
+
+    const bodySize =
+      body(current);
+
+    const candleRange =
+      range(current);
+
+    const upperWick =
+      fin(current.high) -
+      Math.max(
+        fin(current.open),
+        fin(current.close)
+      );
+
+    const lowerWick =
+      Math.min(
+        fin(current.open),
+        fin(current.close)
+      ) -
+      fin(current.low);
+
+    if (
+      isBull(current) &&
+      isBear(previous) &&
+      fin(current.close) >=
+        fin(previous.open) &&
+      fin(current.open) <=
+        fin(previous.close) &&
+      bodySize > body(previous)
+    ) {
+      return {
+        dir: 1,
+        name: "پوشای صعودی",
+        strength: 0.75
+      };
+    }
+
+    if (
+      isBear(current) &&
+      isBull(previous) &&
+      fin(current.close) <=
+        fin(previous.open) &&
+      fin(current.open) >=
+        fin(previous.close) &&
+      bodySize > body(previous)
+    ) {
+      return {
+        dir: -1,
+        name: "پوشای نزولی",
+        strength: 0.75
+      };
+    }
+
+    if (
+      lowerWick >
+        bodySize * 2 &&
+      lowerWick /
+        candleRange >
+        0.55
+    ) {
+      return {
+        dir: 1,
+        name: "چکش",
+        strength: 0.6
+      };
+    }
+
+    if (
+      upperWick >
+        bodySize * 2 &&
+      upperWick /
+        candleRange >
+        0.55
+    ) {
+      return {
+        dir: -1,
+        name:
+          "ستاره دنباله‌دار",
+        strength: 0.6
+      };
+    }
+
+    if (
+      bodySize /
+        candleRange >
+        0.7 &&
+      bodySize >=
+        atrValue * 0.5
+    ) {
+      return isBull(current)
+        ? {
+            dir: 1,
+            name:
+              "مارابوزو صعودی",
+            strength: 0.65
+          }
+        : {
+            dir: -1,
+            name:
+              "مارابوزو نزولی",
+            strength: 0.65
+          };
+    }
+
+    if (
+      bodySize /
+        candleRange <
+      0.12
+    ) {
+      return {
+        dir: 0,
+        name: "دوجی",
+        strength: 0.2
+      };
+    }
+
+    return {
+      dir: isBull(current)
+        ? 1
+        : isBear(current)
+          ? -1
+          : 0,
+
+      name: isBull(current)
+        ? "کندل صعودی"
+        : isBear(current)
+          ? "کندل نزولی"
+          : "خنثی",
+
+      strength:
+        clamp(
+          bodySize /
+            Math.max(
+              atrValue,
+              1e-12
+            ),
+          0,
+          1
+        ) * 0.4
+    };
+  }
+
+  // ==================================================
+  // مومنتوم ادامه روند
+  // ==================================================
+
+  function momentumRun(
+    candles,
+    atrValue
+  ) {
+    const count = Math.max(
+      2,
+      Math.round(
+        positive(
+          C.momentumCandles,
+          3
+        )
+      )
+    );
+
+    const values =
+      candles.slice(-count);
+
+    if (
+      values.length < count
+    ) {
+      return {
+        dir: 0,
+        count: 0
+      };
+    }
+
+    let bullish = 0;
+    let bearish = 0;
+
+    for (
+      let index = 0;
+      index < values.length;
+      index += 1
+    ) {
+      const candle =
+        values[index];
+
+      const strong =
+        body(candle) >=
+        atrValue *
+          positive(
+            C.momentumBodyAtr,
+            0.3
+          );
+
+      if (
+        isBull(candle) &&
+        strong
+      ) {
+        bullish += 1;
+      }
+
+      if (
+        isBear(candle) &&
+        strong
+      ) {
+        bearish += 1;
+      }
+    }
+
+    if (bullish === count) {
+      return {
+        dir: 1,
+        count: bullish
+      };
+    }
+
+    if (bearish === count) {
+      return {
+        dir: -1,
+        count: bearish
+      };
+    }
+
+    const current =
+      last(values);
+
+    const currentStrong =
+      body(current) >=
+      atrValue *
+        positive(
+          C.momentumBodyAtr,
+          0.3
+        );
+
+    if (
+      bullish >= count - 1 &&
+      isBull(current) &&
+      currentStrong
+    ) {
+      return {
+        dir: 1,
+        count: bullish
+      };
+    }
+
+    if (
+      bearish >= count - 1 &&
+      isBear(current) &&
+      currentStrong
+    ) {
+      return {
+        dir: -1,
+        count: bearish
+      };
+    }
+
+    return {
+      dir: 0,
+      count: 0
+    };
+  }
+
+  // ==================================================
+  // رأی ماژول‌ها
+  // ==================================================
+
+  function buildVotes(context) {
+    const price = context.price;
+    const atrValue = context.a;
+    const levels = context.lv;
+    const channel = context.ch;
+    const cloud = context.ichi;
+    const indicators = context.ind;
+    const pattern = context.pat;
+    const trendDirection =
+      context.trendDir;
+    const strongTrend =
+      context.trendStrong;
+
+    const votes = [];
+
+    // 1) حمایت و مقاومت
+    (function () {
+      let direction = 0;
+      let strength = 0;
+      let note =
+        "سطح نزدیکی فعال نیست";
+
+      const resistance =
+        levels.resistance;
+
+      const support =
+        levels.support;
+
+      const distanceResistance =
+        resistance
+          ? (
+              resistance.price -
+              price
+            ) / atrValue
+          : null;
+
+      const distanceSupport =
+        support
+          ? (
+              price -
+              support.price
+            ) / atrValue
+          : null;
+
+      if (
+        distanceResistance !==
+          null &&
+        distanceResistance >= 0 &&
+        distanceResistance <=
+          C.srReactionAtr
+      ) {
+        direction = -1;
+
+        strength =
+          resistance.validity ===
+          "valid"
+            ? 0.7
+            : resistance.validity ===
+                "semi"
+              ? 0.5
+              : 0.3;
+
+        note =
+          "قیمت نزدیک مقاومت " +
+          resistance.validity;
+      } else if (
+        distanceSupport !== null &&
+        distanceSupport >= 0 &&
+        distanceSupport <=
+          C.srReactionAtr
+      ) {
+        direction = 1;
+
+        strength =
+          support.validity ===
+          "valid"
+            ? 0.7
+            : support.validity ===
+                "semi"
+              ? 0.5
+              : 0.3;
+
+        note =
+          "قیمت نزدیک حمایت " +
+          support.validity;
+      } else if (
+        distanceResistance !==
+          null &&
+        distanceSupport !== null
+      ) {
+        if (
+          distanceResistance >
+          distanceSupport * 1.6
+        ) {
+          direction = 1;
+          strength = 0.35;
+          note =
+            "فضای باز تا مقاومت";
+        } else if (
+          distanceSupport >
+          distanceResistance * 1.6
+        ) {
+          direction = -1;
+          strength = 0.35;
+          note =
+            "فضای باز تا حمایت";
+        } else {
+          note =
+            "میانه بین دو سطح";
+        }
+      }
+
+      votes.push({
+        key: "levels",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 2) کانال
+    (function () {
+      if (!channel) {
+        votes.push({
+          key: "channel",
+          dir: 0,
+          strength: 0,
+          note:
+            "کانال محاسبه نشد"
+        });
+
+        return;
+      }
+
+      let direction =
+        channel.dir;
+
+      let strength = 0.4;
+
+      let note =
+        (
+          channel.dir > 0
+            ? "کانال صعودی"
+            : channel.dir < 0
+              ? "کانال نزولی"
+              : "کانال خنثی"
+        ) +
+        " · موقعیت " +
+        Math.round(channel.pos) +
+        "٪";
+
+      if (
+        channel.dir > 0 &&
+        channel.pos > 92
+      ) {
+        direction = -1;
+        strength = 0.3;
+        note =
+          "سقف کانال صعودی";
+      } else if (
+        channel.dir < 0 &&
+        channel.pos < 8
+      ) {
+        direction = 1;
+        strength = 0.3;
+        note =
+          "کف کانال نزولی";
+      } else if (
+        channel.dir > 0 &&
+        channel.pos < 45
+      ) {
+        strength = 0.65;
+        note =
+          "پول‌بک در کانال صعودی";
+      } else if (
+        channel.dir < 0 &&
+        channel.pos > 55
+      ) {
+        strength = 0.65;
+        note =
+          "پول‌بک در کانال نزولی";
+      }
+
+      votes.push({
+        key: "channel",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 3) ایچیموکو
+    (function () {
+      if (!cloud) {
+        votes.push({
+          key: "ichimoku",
+          dir: 0,
+          strength: 0,
+          note:
+            "ابر محاسبه نشد"
+        });
+
+        return;
+      }
+
+      let direction = 0;
+      let strength = 0.3;
+      let note = cloud.state;
+
+      if (
+        cloud.state ===
+        "بالای ابر"
+      ) {
+        direction = 1;
+
+        strength =
+          cloud.tenkan >
+          cloud.kijun
+            ? 0.7
+            : 0.45;
+
+        note =
+          "بالای ابر" +
+          (
+            cloud.tenkan >
+            cloud.kijun
+              ? " و تنکان بالای کیجون"
+              : ""
+          );
+      } else if (
+        cloud.state ===
+        "زیر ابر"
+      ) {
+        direction = -1;
+
+        strength =
+          cloud.tenkan <
+          cloud.kijun
+            ? 0.7
+            : 0.45;
+
+        note =
+          "زیر ابر" +
+          (
+            cloud.tenkan <
+            cloud.kijun
+              ? " و تنکان زیر کیجون"
+              : ""
+          );
+      } else {
+        note =
+          "داخل ابر، جهت نامشخص";
+
+        strength = 0.15;
+      }
+
+      votes.push({
+        key: "ichimoku",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 4) میانگین‌ها
+    (function () {
+      const bullish =
+        indicators.ema9 >
+          indicators.ema21 &&
+        indicators.ema21 >
+          indicators.ema50;
+
+      const bearish =
+        indicators.ema9 <
+          indicators.ema21 &&
+        indicators.ema21 <
+          indicators.ema50;
+
+      let direction = 0;
+      let strength = 0.2;
+      let note =
+        "چیدمان ترکیبی";
+
+      if (bullish) {
+        direction = 1;
+
+        strength =
+          price >
+          indicators.ema9
+            ? 0.75
+            : 0.55;
+
+        note =
+          "چیدمان صعودی میانگین‌ها";
+      } else if (bearish) {
+        direction = -1;
+
+        strength =
+          price <
+          indicators.ema9
+            ? 0.75
+            : 0.55;
+
+        note =
+          "چیدمان نزولی میانگین‌ها";
+      } else if (
+        indicators.ema9 >
+        indicators.ema21
+      ) {
+        direction = 1;
+        strength = 0.35;
+        note =
+          "EMA9 بالای EMA21";
+      } else if (
+        indicators.ema9 <
+        indicators.ema21
+      ) {
+        direction = -1;
+        strength = 0.35;
+        note =
+          "EMA9 زیر EMA21";
+      }
+
+      votes.push({
+        key: "ma",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 5) فیبوناچی
+    (function () {
+      const values =
+        context.candles.slice(
+          -Math.max(
+            10,
+            Math.round(
+              positive(
+                C.fiboLookback,
+                80
+              )
+            )
+          )
+        );
+
+      let high = -Infinity;
+      let low = Infinity;
+
+      for (
+        let index = 0;
+        index < values.length;
+        index += 1
+      ) {
+        high = Math.max(
+          high,
+          fin(values[index].high)
+        );
+
+        low = Math.min(
+          low,
+          fin(values[index].low)
+        );
+      }
+
+      const width = Math.max(
+        1e-12,
+        high - low
+      );
+
+      const position =
+        (price - low) / width;
+
+      let direction = 0;
+      let strength = 0.25;
+
+      let note =
+        "موقعیت فیبو " +
+        Math.round(
+          position * 100
+        ) +
+        "٪";
+
+      if (
+        trendDirection > 0 &&
+        position >= 0.38 &&
+        position <= 0.68
+      ) {
+        direction = 1;
+        strength = 0.55;
+        note =
+          "اصلاح فیبو در روند صعودی";
+      } else if (
+        trendDirection < 0 &&
+        position >= 0.32 &&
+        position <= 0.62
+      ) {
+        direction = -1;
+        strength = 0.55;
+        note =
+          "اصلاح فیبو در روند نزولی";
+      } else if (
+        position > 0.95
+      ) {
+        direction = -1;
+        strength = 0.3;
+        note =
+          "نزدیک سقف دامنه";
+      } else if (
+        position < 0.05
+      ) {
+        direction = 1;
+        strength = 0.3;
+        note =
+          "نزدیک کف دامنه";
+      }
+
+      votes.push({
+        key: "fibo",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 6) RSI و استوک
+    (function () {
+      const rsiValue =
+        indicators.rsi;
+
+      const stochastic =
+        indicators.stoch;
+
+      let direction = 0;
+      let strength = 0.2;
+      let note =
+        "ناحیه خنثی";
+
+      if (rsiValue === null) {
+        votes.push({
+          key: "osc",
+          dir: 0,
+          strength: 0,
+          note: "داده ناکافی"
+        });
+
+        return;
+      }
+
+      const stochasticUp =
+        stochastic &&
+        stochastic.k >
+          stochastic.d;
+
+      const stochasticLimit =
+        clamp(
+          fin(
+            C.stochTrendTolerance,
+            90
+          ),
+          50,
+          100
+        );
+
+      if (
+        strongTrend &&
+        trendDirection > 0
+      ) {
+        if (
+          rsiValue <=
+          C.rsiTrendTolerance
+        ) {
+          direction = 1;
+
+          strength =
+            rsiValue >=
+            C.rsiOverbought
+              ? C.oscStretchStrength
+              : 0.5;
+
+          note =
+            rsiValue >=
+            C.rsiOverbought
+              ? "RSI کشیده اما روند صعودی قوی"
+              : "RSI هم‌جهت روند";
+        } else {
+          direction = -1;
+          strength = 0.45;
+          note =
+            "RSI بیش از حد کشیده";
+        }
+
+        if (
+          stochastic &&
+          stochastic.k >=
+            stochasticLimit &&
+          stochastic.k <
+            stochastic.d
+        ) {
+          strength = Math.max(
+            0.1,
+            strength - 0.15
+          );
+
+          note +=
+            " · استوک در برگشت";
+        }
+      } else if (
+        strongTrend &&
+        trendDirection < 0
+      ) {
+        if (
+          rsiValue >=
+          100 -
+            C.rsiTrendTolerance
+        ) {
+          direction = -1;
+
+          strength =
+            rsiValue <=
+            C.rsiOversold
+              ? C.oscStretchStrength
+              : 0.5;
+
+          note =
+            rsiValue <=
+            C.rsiOversold
+              ? "RSI کشیده اما روند نزولی قوی"
+              : "RSI هم‌جهت روند";
+        } else {
+          direction = 1;
+          strength = 0.45;
+          note =
+            "RSI بیش از حد کشیده";
+        }
+
+        if (
+          stochastic &&
+          stochastic.k <=
+            100 -
+              stochasticLimit &&
+          stochastic.k >
+            stochastic.d
+        ) {
+          strength = Math.max(
+            0.1,
+            strength - 0.15
+          );
+
+          note +=
+            " · استوک در برگشت";
+        }
+      } else {
+        if (
+          rsiValue >=
+          C.rsiOverbought
+        ) {
+          direction = -1;
+          strength = 0.6;
+          note = "اشباع خرید";
+        } else if (
+          rsiValue <=
+          C.rsiOversold
+        ) {
+          direction = 1;
+          strength = 0.6;
+          note = "اشباع فروش";
+        } else if (
+          rsiValue >= 55
+        ) {
+          direction = 1;
+          strength = 0.4;
+          note = "تمایل صعودی";
+        } else if (
+          rsiValue <= 45
+        ) {
+          direction = -1;
+          strength = 0.4;
+          note = "تمایل نزولی";
+        }
+      }
+
+      if (
+        stochastic &&
+        direction !== 0
+      ) {
+        const agrees =
+          (
+            direction > 0 &&
+            stochasticUp
+          ) ||
+          (
+            direction < 0 &&
+            !stochasticUp
+          );
+
+        strength = clamp(
+          strength +
+            (
+              agrees
+                ? 0.1
+                : -0.12
+            ),
+          0,
+          1
+        );
+
+        note += agrees
+          ? " · استوک هم‌جهت"
+          : " · استوک مخالف";
+      }
+
+      votes.push({
+        key: "osc",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 7) MACD
+    (function () {
+      const momentum =
+        indicators.macd;
+
+      if (!momentum) {
+        votes.push({
+          key: "momentum",
+          dir: 0,
+          strength: 0,
+          note: "داده ناکافی"
+        });
+
+        return;
+      }
+
+      let direction = 0;
+      let strength = 0.25;
+      let note =
+        "مومنتوم خنثی";
+
+      const rising =
+        momentum.hist >
+        momentum.prevHist;
+
+      if (momentum.hist > 0) {
+        direction = 1;
+
+        strength =
+          rising
+            ? 0.7
+            : 0.45;
+
+        note =
+          rising
+            ? "هیستوگرام مثبت و در حال رشد"
+            : "هیستوگرام مثبت اما ضعیف";
+      } else if (
+        momentum.hist < 0
+      ) {
+        direction = -1;
+
+        strength =
+          !rising
+            ? 0.7
+            : 0.45;
+
+        note =
+          !rising
+            ? "هیستوگرام منفی و در حال رشد"
+            : "هیستوگرام منفی اما ضعیف";
+      }
+
+      votes.push({
+        key: "momentum",
+        dir: direction,
+        strength,
+        note
+      });
+    })();
+
+    // 8) کندل
+    votes.push({
+      key: "candle",
+      dir: pattern.dir,
+      strength:
+        pattern.strength,
+      note: pattern.name
+    });
+
+    return votes;
+  }
+
+  function scoreOf(
+    votes,
+    direction
+  ) {
+    const weights = {
+      levels: 1.2,
+      channel: 1,
+      ichimoku: 1,
+      ma: 1.25,
+      fibo: 0.7,
+      osc: 0.9,
+      momentum: 1.15,
+      candle: 0.9
+    };
+
+    let positiveScore = 0;
+    let negativeScore = 0;
+    let totalWeight = 0;
+
+    for (
+      let index = 0;
+      index < votes.length;
+      index += 1
+    ) {
+      const vote = votes[index];
+
+      const weight =
+        weights[vote.key] || 1;
+
+      totalWeight += weight;
+
+      if (!vote.dir) {
+        continue;
+      }
+
+      if (
+        vote.dir === direction
+      ) {
+        positiveScore +=
+          weight *
+          clamp(
+            vote.strength,
+            0,
+            1
+          );
+      } else {
+        negativeScore +=
+          weight *
+          clamp(
+            vote.strength,
+            0,
+            1
+          );
+      }
+    }
+
+    if (totalWeight <= 0) {
+      return 0;
+    }
+
+    return clamp(
+      (
+        (
+          positiveScore -
+          negativeScore * 0.65
+        ) / totalWeight
+      ) * 100 + 42,
+      0,
+      100
+    );
+  }
+
+  function agreeCount(
+    votes,
+    direction
+  ) {
+    let agree = 0;
+    let strongOpposite = 0;
+
+    for (
+      let index = 0;
+      index < votes.length;
+      index += 1
+    ) {
+      const vote = votes[index];
+
+      if (!vote.dir) {
+        continue;
+      }
+
+      if (
+        vote.dir === direction
+      ) {
+        if (
+          vote.strength >= 0.3
+        ) {
+          agree += 1;
+        }
+      } else if (
+        vote.strength >= 0.55
+      ) {
+        strongOpposite += 1;
+      }
+    }
+
+    return {
+      agree,
+      strongOpp:
+        strongOpposite
+    };
+  }
+
+  // ==================================================
+  // انقضای تطبیقی
+  // ==================================================
+
+  function computeExpiry(
+    context,
+    setup,
+    direction
+  ) {
+    const candles =
+      context.candles;
+
+    const atrValue =
+      context.a;
+
+    const price =
+      context.price;
+
+    const timeframe =
+      context.tf;
+
+    const indicators =
+      context.ind;
+
+    const lookback = Math.max(
+      3,
+      Math.round(
+        positive(
+          C.expirySpeedLookback,
+          10
+        )
+      )
+    );
+
+    const bodies = candles
+      .slice(-lookback)
+      .map(body);
+
+    const minimumSpeed =
+      positive(
+        C.expiryMinSpeedAtr,
+        0.25
+      );
+
+    const speedAtr = Math.max(
+      minimumSpeed,
+      atrValue > 0
+        ? avg(bodies) / atrValue
+        : minimumSpeed
+    );
+
+    let targetAtr =
+      positive(
+        C.expiryTargetAtr,
+        0.9
+      );
+
+    const levels = context.lv;
+
+    if (
+      direction === "BUY" &&
+      levels.resistance
+    ) {
+      const distance =
+        (
+          levels.resistance.price -
+          price
+        ) / atrValue;
+
+      if (distance > 0.15) {
+        targetAtr = Math.min(
+          targetAtr,
+          distance * 0.85
+        );
+      }
+    }
+
+    if (
+      direction === "PUT" &&
+      levels.support
+    ) {
+      const distance =
+        (
+          price -
+          levels.support.price
+        ) / atrValue;
+
+      if (distance > 0.15) {
+        targetAtr = Math.min(
+          targetAtr,
+          distance * 0.85
+        );
+      }
+    }
+
+    targetAtr = Math.max(
+      0.25,
+      targetAtr
+    );
+
+    if (setup === "BREAKOUT") {
+      targetAtr *= 1.25;
+    }
+
+    if (
+      setup ===
+      "LEVEL_REACTION"
+    ) {
+      targetAtr *= 1.2;
+    }
+
+    if (setup === "PULLBACK") {
+      targetAtr *= 1.1;
+    }
+
+    let candlesNeeded =
+      targetAtr / speedAtr;
+
+    candlesNeeded *= positive(
+      C.expirySafetyMult,
+      1.25
+    );
+
+    const adxValue =
+      indicators.adx
+        ? indicators.adx.adx
+        : 0;
+
+    if (adxValue >= 30) {
+      candlesNeeded *= 0.85;
+    } else if (
+      adxValue <= 18
+    ) {
+      candlesNeeded *= 1.2;
+    }
+
+    let seconds =
+      candlesNeeded * timeframe;
+
+    const atrPercentage =
+      price > 0
+        ? atrValue / price
+        : 0;
+
+    if (
+      atrPercentage > 0 &&
+      atrPercentage <
+        positive(
+          C.expiryLowVolAtrPct,
+          0.0004
+        )
+    ) {
+      seconds *= positive(
+        C.expiryLowVolMult,
+        1.4
+      );
+    }
+
+    seconds = clamp(
+      seconds,
+
+      timeframe *
+        positive(
+          C.expiryMinTfMult,
+          1
+        ),
+
+      timeframe *
+        positive(
+          C.expiryMaxTfMult,
+          8
+        )
+    );
+
+    const bySetup =
+      (
+        C.expiryBySetup || {}
+      )[setup];
+
+    if (bySetup) {
+      seconds = clamp(
+        seconds,
+        positive(bySetup.min, 15),
+        positive(bySetup.max, 600)
+      );
+    }
+
+    seconds = clamp(
+      seconds,
+      positive(
+        C.expiryMinSec,
+        15
+      ),
+      positive(
+        C.expiryMaxSec,
+        600
+      )
+    );
+
+    const step = Math.max(
+      1,
+      Math.round(
+        positive(
+          C.expiryRoundToSec,
+          5
+        )
+      )
+    );
+
+    seconds =
+      Math.round(
+        seconds / step
+      ) * step;
+
+    if (bySetup) {
+      seconds = clamp(
+        seconds,
+        positive(bySetup.min, 15),
+        positive(bySetup.max, 600)
+      );
+    }
+
+    seconds = clamp(
+      seconds,
+      positive(
+        C.expiryMinSec,
+        15
+      ),
+      positive(
+        C.expiryMaxSec,
+        600
+      )
+    );
+
+    return {
+      seconds:
+        Math.round(seconds),
+
+      speedAtr:
+        Number(
+          speedAtr.toFixed(3)
+        ),
+
+      targetAtr:
+        Number(
+          targetAtr.toFixed(3)
+        ),
+
+      candlesNeeded:
+        Number(
+          candlesNeeded.toFixed(2)
+        ),
+
+      setup
+    };
+  }
+
+  // ==================================================
+  // کیفیت نماد
+  // ==================================================
+
+  function qualityOf(context) {
+    const indicators =
+      context.ind;
+
+    const price =
+      context.price;
+
+    const atrValue =
+      context.a;
+
+    const levels =
+      context.lv;
+
+    const movementEfficiency =
+      context.eff;
+
+    const adxValue =
+      indicators.adx
+        ? indicators.adx.adx
+        : 0;
+
+    const atrPercentage =
+      price > 0
+        ? atrValue / price
+        : 0;
+
+    const adxOk =
+      adxValue >=
+      positive(
+        C.qualityMinAdx,
+        16
+      );
+
+    const efficiencyOk =
+      movementEfficiency >=
+      positive(
+        C.qualityMinEfficiency,
+        0.18
+      );
+
+    const atrOk =
+      atrPercentage >=
+      positive(
+        C.qualityMinAtrPct,
+        0.0002
+      );
+
+    let roomOk = true;
+
+    if (
+      levels.resistance &&
+      levels.support &&
+      atrValue > 0
+    ) {
+      roomOk =
+        (
+          levels.resistance.price -
+          levels.support.price
+        ) / atrValue >=
+        positive(
+          C.qualityMinRangeAtr,
+          1.6
+        );
+    }
+
+    const flags = [
+      adxOk,
+      efficiencyOk,
+      atrOk,
+      roomOk
+    ];
+
+    const passed =
+      flags.filter(Boolean).length;
+
+    return {
+      ok: passed >= 3,
+      adxOk,
+      effOk: efficiencyOk,
+      atrOk,
+      roomOk,
+      passed,
+      adx: adxValue,
+      efficiency:
+        movementEfficiency,
+      atrPct:
+        atrPercentage
+    };
+  }
+
+  // ==================================================
+  // وضعیت شکست
+  // ==================================================
+
+  function resetBreak(key) {
+    BRK.key = key || "";
+    BRK.side = null;
+    BRK.level = null;
+    BRK.candleTime = 0;
+    BRK.startedAt = 0;
+    BRK.bars = 0;
+    BRK.retested = false;
+  }
+
+  function startBreak(
+    key,
+    side,
+    level,
+    time
+  ) {
+    BRK.key = key;
+    BRK.side = side;
+    BRK.level = level;
+    BRK.candleTime = time;
+    BRK.startedAt = time;
+    BRK.bars = 0;
+    BRK.retested = false;
+  }
+
+  function updateBreakState(
+    context,
+    previousLevels,
+    key
+  ) {
+    const candles =
+      context.candles;
+
+    const current =
+      last(candles);
+
+    const atrValue =
+      context.a;
+
+    const timeframe =
+      context.tf;
+
+    const currentTime =
+      candleTime(current);
+
+    if (BRK.key !== key) {
+      resetBreak(key);
+    }
+
+    const maximumAgeBars = Math.max(
+      3,
+      Math.round(
+        fin(
+          C.breakoutMaxPendingBars,
+          6
+        )
+      )
+    );
+
+    if (
+      BRK.side &&
+      BRK.startedAt > 0 &&
+      currentTime > 0 &&
+      currentTime -
+        BRK.startedAt >
+        timeframe *
+          maximumAgeBars
+    ) {
+      resetBreak(key);
+    }
+
+    if (
+      BRK.side === "up" &&
+      Number.isFinite(
+        Number(BRK.level)
+      )
+    ) {
+      const level =
+        fin(BRK.level);
+
+      const invalidation =
+        level -
+        atrValue *
+          positive(
+            C.srBreakAtr,
+            0.3
+          );
+
+      if (
+        fin(current.close) <
+        invalidation
+      ) {
+        resetBreak(key);
+        return;
+      }
+
+      if (
+        fin(current.close) >
+        level
+      ) {
+        if (
+          currentTime !==
+          BRK.candleTime
+        ) {
+          BRK.bars += 1;
+          BRK.candleTime =
+            currentTime;
+        }
+
+        const tolerance =
+          atrValue *
+          positive(
+            C.breakoutRetestAtr,
+            0.35
+          );
+
+        const low =
+          fin(current.low);
+
+        const touched =
+          low <=
+            level + tolerance &&
+          low >=
+            level -
+              atrValue *
+                positive(
+                  C.srBreakAtr,
+                  0.3
+                );
+
+        if (
+          C.allowBreakoutRetest &&
+          touched &&
+          fin(current.close) >
+            level &&
+          isBull(current)
+        ) {
+          BRK.retested = true;
+        }
+      }
+
+      return;
+    }
+
+    if (
+      BRK.side === "down" &&
+      Number.isFinite(
+        Number(BRK.level)
+      )
+    ) {
+      const level =
+        fin(BRK.level);
+
+      const invalidation =
+        level +
+        atrValue *
+          positive(
+            C.srBreakAtr,
+            0.3
+          );
+
+      if (
+        fin(current.close) >
+        invalidation
+      ) {
+        resetBreak(key);
+        return;
+      }
+
+      if (
+        fin(current.close) <
+        level
+      ) {
+        if (
+          currentTime !==
+          BRK.candleTime
+        ) {
+          BRK.bars += 1;
+          BRK.candleTime =
+            currentTime;
+        }
+
+        const tolerance =
+          atrValue *
+          positive(
+            C.breakoutRetestAtr,
+            0.35
+          );
+
+        const high =
+          fin(current.high);
+
+        const touched =
+          high >=
+            level - tolerance &&
+          high <=
+            level +
+              atrValue *
+                positive(
+                  C.srBreakAtr,
+                  0.3
+                );
+
+        if (
+          C.allowBreakoutRetest &&
+          touched &&
+          fin(current.close) <
+            level &&
+          isBear(current)
+        ) {
+          BRK.retested = true;
+        }
+      }
+
+      return;
+    }
+
+    const previousResistance =
+      previousLevels.resistance;
+
+    const previousSupport =
+      previousLevels.support;
+
+    const bodyRatio =
+      body(current) /
+      range(current);
+
+    const minimumBodyRatio =
+      positive(
+        C.breakoutMinBodyRatio,
+        0.45
+      );
+
+    const closeDistance =
+      atrValue *
+      positive(
+        C.breakoutCloseAtr,
+        0.2
+      );
+
+    if (
+      previousResistance &&
+      fin(current.close) >
+        previousResistance.price +
+          closeDistance &&
+      bodyRatio >=
+        minimumBodyRatio &&
+      isBull(current)
+    ) {
+      startBreak(
+        key,
+        "up",
+        previousResistance.price,
+        currentTime
+      );
+
+      return;
+    }
+
+    if (
+      previousSupport &&
+      fin(current.close) <
+        previousSupport.price -
+          closeDistance &&
+      bodyRatio >=
+        minimumBodyRatio &&
+      isBear(current)
+    ) {
+      startBreak(
+        key,
+        "down",
+        previousSupport.price,
+        currentTime
+      );
+    }
+  }
+
+  // ==================================================
+  // آمادگی داده
+  // ==================================================
+
+  function minimumCandles() {
+    return Math.max(
+      30,
+      Math.round(
+        positive(
+          C.minCandles,
+          120
+        )
+      )
+    );
+  }
+
+  // تعداد کندل بسته‌شده موجود؛ آخرین کندل در حال تشکیل است.
+  function closedCandleCount(allCandles) {
+    const normalized =
+      cleanCandles(allCandles);
+
+    return Math.max(
+      0,
+      normalized.length - 1
+    );
+  }
+
+  // آیا موتور برای سیگنال و تعویض نماد آماده است؟
+  function warmupReady(allCandles) {
+    return (
+      closedCandleCount(allCandles) >=
+      minimumCandles()
+    );
+  }
+
+  // ==================================================
+  // تحلیل اصلی
+  // ==================================================
+
+  function analyze(
+    allCandles,
+    tfSeconds,
+    marketKey
+  ) {
+    const timeframe = Math.max(
+      1,
+      Math.round(
+        positive(tfSeconds, 60)
+      )
+    );
+
+    const normalized =
+      cleanCandles(allCandles);
+
+    const need =
+      minimumCandles();
+
+    if (normalized.length < 3) {
+      return {
+        status: "waiting",
+        have: Math.max(
+          0,
+          normalized.length - 1
+        ),
+        need,
+        warmup: true,
+        reason:
+          "در حال تکمیل کندل‌ها"
+      };
+    }
+
+    // آخرین کندل در حال تشکیل است.
+    const candles =
+      normalized.slice(0, -1);
+
+    if (
+      candles.length < need
+    ) {
+      return {
+        status: "waiting",
+        have: candles.length,
+        need,
+        warmup: true,
+        reason:
+          "در حال تکمیل کندل‌ها (" +
+          candles.length +
+          " از " +
+          need +
+          ")"
+      };
+    }
+
+    const closes = candles.map(
+      (candle) =>
+        fin(candle.close)
+    );
+
+    const price = fin(
+      last(candles).close
+    );
+
+    const atrValue = atr(
+      candles,
+      C.atrPeriod
+    );
+
+    if (
+      !Number.isFinite(atrValue) ||
+      atrValue <= 0
+    ) {
+      return {
+        status: "error",
+        blockCode: "ENGINE_ERROR",
+        reason:
+          "ATR محاسبه نشد"
+      };
+    }
+
+    const indicators = {
+      rsi: rsi(
+        closes,
+        C.rsiPeriod
+      ),
+
+      stoch: stoch(
+        candles,
+        C.stochK,
+        C.stochD
+      ),
+
+      macd: macd(closes),
+
+      ema9: last(
+        ema(
+          closes,
+          C.emaFast
+        )
+      ),
+
+      ema21: last(
+        ema(
+          closes,
+          C.emaSlow
+        )
+      ),
+
+      ema50: last(
+        ema(
+          closes,
+          C.emaTrend
+        )
+      ),
+
+      sma100: smaLast(
+        closes,
+        C.smaLong
+      ),
+
+      atr: atrValue,
+
+      adx: adx(
+        candles,
+        C.adxPeriod
+      ),
+
+      bb: bollinger(
+        closes,
+        C.bbPeriod,
+        C.bbStdDev
+      )
+    };
+
+    const cloud =
+      ichimoku(candles);
+
+    const channel =
+      regression(
+        candles,
+        C.channelLookback
+      );
+
+    const structure =
+      structureOf(candles);
+
+    const movementEfficiency =
+      efficiency(
+        candles,
+        C.structureLookback
+      );
+
+    const levels =
+      buildLevels(
+        candles,
+        atrValue
+      );
+
+    const previousLevels =
+      buildLevels(
+        candles.slice(0, -1),
+        atrValue
+      );
+
+    const pattern =
+      candlePattern(
+        candles,
+        atrValue
+      );
+
+    const adxValue =
+      indicators.adx
+        ? indicators.adx.adx
+        : 0;
+
+    const atrPercentage =
+      price > 0
+        ? atrValue / price
+        : 0;
+
+    const emaBullish =
+      indicators.ema9 >
+        indicators.ema21 &&
+      indicators.ema21 >
+        indicators.ema50;
+
+    const emaBearish =
+      indicators.ema9 <
+        indicators.ema21 &&
+      indicators.ema21 <
+        indicators.ema50;
+
+    let upScore = 0;
+    let downScore = 0;
+
+    if (emaBullish) {
+      upScore += 1;
+    }
+
+    if (emaBearish) {
+      downScore += 1;
+    }
+
+    if (structure.dir > 0) {
+      upScore += 1;
+    }
+
+    if (structure.dir < 0) {
+      downScore += 1;
+    }
+
+    if (
+      channel &&
+      channel.dir > 0
+    ) {
+      upScore += 1;
+    }
+
+    if (
+      channel &&
+      channel.dir < 0
+    ) {
+      downScore += 1;
+    }
+
+    if (
+      cloud &&
+      cloud.state ===
+        "بالای ابر"
+    ) {
+      upScore += 1;
+    }
+
+    if (
+      cloud &&
+      cloud.state ===
+        "زیر ابر"
+    ) {
+      downScore += 1;
+    }
+
+    if (
+      indicators.macd &&
+      indicators.macd.hist > 0
+    ) {
+      upScore += 1;
+    }
+
+    if (
+      indicators.macd &&
+      indicators.macd.hist < 0
+    ) {
+      downScore += 1;
+    }
+
+    if (
+      movementEfficiency >= 0.3 &&
+      price >
+        fin(indicators.ema50)
+    ) {
+      upScore += 1;
+    }
+
+    if (
+      movementEfficiency >= 0.3 &&
+      price <
+        fin(indicators.ema50)
+    ) {
+      downScore += 1;
+    }
+
+    const trendDirection =
+      upScore > downScore
+        ? 1
+        : downScore > upScore
+          ? -1
+          : 0;
+
+    const trendScore = Math.max(
+      upScore,
+      downScore
+    );
+
+    let regime = "transition";
+
+    if (
+      adxValue >= C.trendAdx &&
+      trendScore >=
+        C.trendForceScore
+    ) {
+      regime = "trend";
+    } else if (
+      adxValue >= C.trendAdx &&
+      trendScore >= 3
+    ) {
+      regime = "trend";
+    } else if (
+      trendScore >= 4 &&
+      adxValue >= C.rangeAdx
+    ) {
+      regime = "emerging";
+    } else if (
+      indicators.bb &&
+      indicators.bb.widthPct <
+        C.squeezeBbWidthPct &&
+      trendScore < 4
+    ) {
+      regime = "squeeze";
+    } else if (
+      adxValue < C.rangeAdx &&
+      trendScore < 4
+    ) {
+      regime = "range";
+    }
+
+    const trendStrong =
+      (
+        regime === "trend" ||
+        regime === "emerging"
+      ) &&
+      trendScore >=
+        C.trendForceScore;
+
+    const context = {
+      candles,
+      price,
+      a: atrValue,
+      tf: timeframe,
+      ind: indicators,
+      ichi: cloud,
+      ch: channel,
+      st: structure,
+      eff: movementEfficiency,
+      lv: levels,
+      pat: pattern,
+      trendDir:
+        trendDirection,
+      trendScore,
+      trendStrong,
+      regime
+    };
+
+    const votes =
+      buildVotes(context);
+
+    const quality =
+      qualityOf(context);
+
+    const momentum =
+      momentumRun(
+        candles,
+        atrValue
+      );
+
+    const base = {
+      status: "none",
+      price,
+      regime,
+      warmup: false,
+      have: candles.length,
+      need,
+
+      regimeFa: {
+        trend:
+          "روند قدرتمند",
+        emerging:
+          "روند نوظهور",
+        range:
+          "بازار رنج",
+        squeeze:
+          "فشردگی",
+        transition:
+          "بازار در حال گذار"
+      }[regime],
+
+      trendScore,
+      trendDir:
+        trendDirection,
+
+      structure:
+        structure.text,
+
+      efficiency:
+        movementEfficiency,
+
+      adx: adxValue,
+      atrPct:
+        atrPercentage,
+
+      channelDir:
+        channel
+          ? channel.dir
+          : 0,
+
+      channelPos:
+        channel
+          ? Math.round(
+              channel.pos
+            )
+          : 0,
+
+      ichiState:
+        cloud
+          ? cloud.state
+          : "—",
+
+      candleName:
+        pattern.name,
+
+      resistance:
+        levels.resistance
+          ? levels.resistance.price
+          : null,
+
+      support:
+        levels.support
+          ? levels.support.price
+          : null,
+
+      resistanceValidity:
+        levels.resistance
+          ? levels.resistance
+              .validity
+          : null,
+
+      supportValidity:
+        levels.support
+          ? levels.support
+              .validity
+          : null,
+
+      resistanceTouches:
+        levels.resistance
+          ? levels.resistance
+              .touches
+          : 0,
+
+      supportTouches:
+        levels.support
+          ? levels.support
+              .touches
+          : 0,
+
+      pendingLevel: null,
+      votes,
+      quality,
+      momentum,
+      reasons: []
+    };
+
+    // بررسی نوسان فقط بعد از آماده‌شدن کامل داده انجام می‌شود.
+    if (
+      atrPercentage <
+      C.minAtrPct
+    ) {
+      return Object.assign(
+        base,
+        {
+          blockCode:
+            "LOW_VOLATILITY",
+
+          reason:
+            "نوسان بازار برای ورود کافی نیست"
+        }
+      );
+    }
+
+    if (
+      atrPercentage >
+      C.maxAtrPct
+    ) {
+      return Object.assign(
+        base,
+        {
+          blockCode:
+            "HIGH_VOLATILITY",
+
+          reason:
+            "نوسان بازار بیش از حد مجاز است"
+        }
+      );
+    }
+
+    const resistance =
+      levels.resistance;
+
+    const support =
+      levels.support;
+
+    const distanceResistance =
+      resistance
+        ? (
+            resistance.price -
+            price
+          ) / atrValue
+        : Infinity;
+
+    const distanceSupport =
+      support
+        ? (
+            price -
+            support.price
+          ) / atrValue
+        : Infinity;
+
+    const currentCandle =
+      last(candles);
+
+    const previousCandle =
+      candles[
+        candles.length - 2
+      ];
+
+    const key =
+      String(
+        marketKey || ""
+      ) +
+      "|" +
+      timeframe;
+
+    updateBreakState(
+      context,
+      previousLevels,
+      key
+    );
+
+    const breakoutConfirmed =
+      Boolean(BRK.side) &&
+      (
+        BRK.bars >=
+          Math.max(
+            1,
+            Math.round(
+              positive(
+                C.breakoutConfirmBars,
+                1
+              )
+            )
+          ) ||
+        BRK.retested
+      );
+
+    function finish(
+      direction,
+      setup,
+      reasons
+    ) {
+      const numericDirection =
+        direction === "BUY"
+          ? 1
+          : -1;
+
+      const rawScore =
+        scoreOf(
+          votes,
+          numericDirection
+        );
+
+      const agreement =
+        agreeCount(
+          votes,
+          numericDirection
+        );
+
+      const maximumOpposite =
+        (
+          regime === "trend" ||
+          regime === "emerging"
+        )
+          ? fin(
+              C.maxStrongOppositeTrend,
+              2
+            )
+          : fin(
+              C.maxStrongOpposite,
+              1
+            );
+
+      let requiredScore =
+        C.minScoreRange;
+
+      if (regime === "trend") {
+        requiredScore =
+          C.minScoreTrend;
+      } else if (
+        regime === "emerging"
+      ) {
+        requiredScore =
+          C.minScoreEmerging;
+      } else if (
+        regime === "squeeze"
+      ) {
+        requiredScore =
+          C.minScoreSqueeze;
+      }
+
+      if (
+        setup === "PULLBACK"
+      ) {
+        requiredScore = Math.min(
+          requiredScore,
+          C.minScorePullback
+        );
+      }
+
+      const counterTrend =
+        (
+          trendDirection > 0 &&
+          direction === "PUT"
+        ) ||
+        (
+          trendDirection < 0 &&
+          direction === "BUY"
+        );
+
+      if (
+        counterTrend &&
+        trendScore >=
+          C.counterTrendGuardScore
+      ) {
+        requiredScore = Math.max(
+          requiredScore,
+          C.minScoreCounterTrend
+        );
+      }
+
+      let bonus = 0;
+
+      if (
+        setup === "TREND" &&
+        momentum.dir ===
+          numericDirection
+      ) {
+        bonus = fin(
+          C.momentumBonus,
+          10
+        );
+      }
+
+      const finalScore = clamp(
+        rawScore + bonus,
+        0,
+        100
+      );
+
+      if (
+        agreement.agree <
+        C.minAgreeModules
+      ) {
+        return Object.assign(
+          base,
+          {
+            blockCode:
+              "LOW_AGREEMENT",
+
+            reason:
+              "فقط " +
+              agreement.agree +
+              " ماژول هم‌جهت است",
+
+            candidateDir:
+              direction,
+
+            score:
+              Math.round(
+                finalScore
+              ),
+
+            agree:
+              agreement.agree,
+
+            strongOpposite:
+              agreement.strongOpp
+          }
+        );
+      }
+
+      if (
+        agreement.strongOpp >
+        maximumOpposite
+      ) {
+        return Object.assign(
+          base,
+          {
+            blockCode:
+              "MODULE_CONFLICT",
+
+            reason:
+              agreement.strongOpp +
+              " ماژول مخالف قوی وجود دارد",
+
+            candidateDir:
+              direction,
+
+            score:
+              Math.round(
+                finalScore
+              ),
+
+            agree:
+              agreement.agree,
+
+            strongOpposite:
+              agreement.strongOpp
+          }
+        );
+      }
+
+      if (
+        finalScore <
+        requiredScore
+      ) {
+        return Object.assign(
+          base,
+          {
+            blockCode:
+              "LOW_SCORE",
+
+            reason:
+              "امتیاز " +
+              Math.round(
+                finalScore
+              ) +
+              " کمتر از حد " +
+              Math.round(
+                requiredScore
+              ) +
+              " است",
+
+            candidateDir:
+              direction,
+
+            score:
+              Math.round(
+                finalScore
+              ),
+
+            agree:
+              agreement.agree,
+
+            strongOpposite:
+              agreement.strongOpp
+          }
+        );
+      }
+
+      const expiry =
+        computeExpiry(
+          context,
+          setup,
+          direction
+        );
+
+      return Object.assign(
+        base,
+        {
+          status: "signal",
+          dir: direction,
+          setup,
+
+          score:
+            Math.round(
+              finalScore
+            ),
+
+          needScore:
+            Math.round(
+              requiredScore
+            ),
+
+          agree:
+            agreement.agree,
+
+          strongOpposite:
+            agreement.strongOpp,
+
+          expirySec:
+            expiry.seconds,
+
+          expiryInfo:
+            expiry,
+
+          lastClosedTime:
+            candleTime(
+              currentCandle
+            ),
+
+          reasons:
+            reasons.concat([
+              "امتیاز " +
+                Math.round(
+                  finalScore
+                ) +
+                " از " +
+                Math.round(
+                  requiredScore
+                ),
+
+              agreement.agree +
+                " ماژول هم‌جهت",
+
+              "انقضا " +
+                expiry.seconds +
+                " ثانیه"
+            ])
+        }
+      );
+    }
+
+    if (
+      breakoutConfirmed &&
+      BRK.side === "up"
+    ) {
+      const result = finish(
+        "BUY",
+        "BREAKOUT",
+        [
+          "شکست مقاومت با بسته‌شدن معتبر",
+
+          BRK.retested
+            ? "پول‌بک موفق به سطح شکسته‌شده"
+            : "تثبیت بالای سطح"
+        ]
+      );
+
+      if (
+        result.status ===
+        "signal"
+      ) {
+        resetBreak(key);
+      }
+
+      return result;
+    }
+
+    if (
+      breakoutConfirmed &&
+      BRK.side === "down"
+    ) {
+      const result = finish(
+        "PUT",
+        "BREAKOUT",
+        [
+          "شکست حمایت با بسته‌شدن معتبر",
+
+          BRK.retested
+            ? "پول‌بک موفق به سطح شکسته‌شده"
+            : "تثبیت زیر سطح"
+        ]
+      );
+
+      if (
+        result.status ===
+        "signal"
+      ) {
+        resetBreak(key);
+      }
+
+      return result;
+    }
+
+    if (
+      BRK.side === "up" &&
+      !breakoutConfirmed
+    ) {
+      return Object.assign(
+        base,
+        {
+          pendingLevel:
+            "resistance",
+
+          blockCode:
+            "BREAKOUT_PENDING",
+
+          reason:
+            "مقاومت شکسته شد، منتظر تثبیت یا پول‌بک"
+        }
+      );
+    }
+
+    if (
+      BRK.side === "down" &&
+      !breakoutConfirmed
+    ) {
+      return Object.assign(
+        base,
+        {
+          pendingLevel:
+            "support",
+
+          blockCode:
+            "BREAKDOWN_PENDING",
+
+          reason:
+            "حمایت شکسته شد، منتظر تثبیت یا پول‌بک"
+        }
+      );
+    }
+
+    function rejectionOk(side) {
+      const needsBearish =
+        side === "res";
+
+      const current =
+        currentCandle;
+
+      const previous =
+        previousCandle;
+
+      if (
+        !current ||
+        !previous
+      ) {
+        return false;
+      }
+
+      const bodyOk =
+        body(current) >=
+        atrValue *
+          positive(
+            C.rejectionBodyAtr,
+            0.4
+          );
+
+      const directionOk =
+        needsBearish
+          ? isBear(current)
+          : isBull(current);
+
+      if (
+        !bodyOk ||
+        !directionOk
+      ) {
+        return false;
+      }
+
+      const upperWick =
+        fin(current.high) -
+        Math.max(
+          fin(current.open),
+          fin(current.close)
+        );
+
+      const lowerWick =
+        Math.min(
+          fin(current.open),
+          fin(current.close)
+        ) -
+        fin(current.low);
+
+      const minimumWick =
+        positive(
+          C.rejectionMinWickRatio,
+          0.25
+        );
+
+      const wickOk =
+        needsBearish
+          ? (
+              upperWick /
+                range(current) >=
+                minimumWick ||
+              (
+                resistance &&
+                fin(previous.high) >=
+                  resistance.price -
+                    atrValue * 0.1
+              )
+            )
+          : (
+              lowerWick /
+                range(current) >=
+                minimumWick ||
+              (
+                support &&
+                fin(previous.low) <=
+                  support.price +
+                    atrValue * 0.1
+              )
+            );
+
+      if (!wickOk) {
+        return false;
+      }
+
+      const counterTrend =
+        needsBearish
+          ? trendDirection > 0
+          : trendDirection < 0;
+
+      if (
+        counterTrend &&
+        trendScore >=
+          C.counterTrendGuardScore &&
+        C.rejectionNeedsFollowThrough
+      ) {
+        return needsBearish
+          ? fin(current.close) <
+              fin(previous.low)
+          : fin(current.close) >
+              fin(previous.high);
+      }
+
+      return true;
+    }
+
+    if (
+      resistance &&
+      distanceResistance >= 0 &&
+      distanceResistance <=
+        C.srReactionAtr
+    ) {
+      if (
+        rejectionOk("res")
+      ) {
+        return finish(
+          "PUT",
+          "LEVEL_REACTION",
+          [
+            "رد شدن از مقاومت " +
+              resistance.validity,
+
+            resistance.touches +
+              " برخورد ثبت‌شده"
+          ]
+        );
+      }
+
+      return Object.assign(
+        base,
+        {
+          pendingLevel:
+            "resistance",
+
+          blockCode:
+            "AT_RESISTANCE_WAIT",
+
+          reason:
+            trendDirection > 0 &&
+            trendScore >=
+              C.counterTrendGuardScore
+              ? "روند صعودی است؛ PUT تا تأیید کامل رد مقاومت ممنوع"
+              : "قیمت روی مقاومت است، منتظر رد یا شکست"
+        }
+      );
+    }
+
+    if (
+      support &&
+      distanceSupport >= 0 &&
+      distanceSupport <=
+        C.srReactionAtr
+    ) {
+      if (
+        rejectionOk("sup")
+      ) {
+        return finish(
+          "BUY",
+          "LEVEL_REACTION",
+          [
+            "برگشت از حمایت " +
+              support.validity,
+
+            support.touches +
+              " برخورد ثبت‌شده"
+          ]
+        );
+      }
+
+      return Object.assign(
+        base,
+        {
+          pendingLevel:
+            "support",
+
+          blockCode:
+            "AT_SUPPORT_WAIT",
+
+          reason:
+            trendDirection < 0 &&
+            trendScore >=
+              C.counterTrendGuardScore
+              ? "روند نزولی است؛ CALL تا تأیید کامل برگشت ممنوع"
+              : "قیمت روی حمایت است، منتظر برگشت یا شکست"
+        }
+      );
+    }
+
+    if (
+      regime === "trend" ||
+      regime === "emerging"
+    ) {
+      const nearAverage =
+        Math.abs(
+          price -
+          fin(indicators.ema9)
+        ) <=
+          atrValue *
+            C.pullbackAtr ||
+        Math.abs(
+          price -
+          fin(indicators.ema21)
+        ) <=
+          atrValue *
+            C.pullbackAtr;
+
+      if (
+        trendDirection > 0 &&
+        nearAverage &&
+        isBull(currentCandle) &&
+        distanceResistance >
+          C.srNoTradeAtr
+      ) {
+        return finish(
+          "BUY",
+          "PULLBACK",
+          [
+            "پول‌بک به میانگین در روند صعودی",
+            "کندل تأییدی صعودی"
+          ]
+        );
+      }
+
+      if (
+        trendDirection < 0 &&
+        nearAverage &&
+        isBear(currentCandle) &&
+        distanceSupport >
+          C.srNoTradeAtr
+      ) {
+        return finish(
+          "PUT",
+          "PULLBACK",
+          [
+            "پول‌بک به میانگین در روند نزولی",
+            "کندل تأییدی نزولی"
+          ]
+        );
+      }
+    }
+
+    if (
+      (
+        regime === "trend" ||
+        regime === "emerging"
+      ) &&
+      momentum.dir !== 0 &&
+      momentum.dir ===
+        trendDirection
+    ) {
+      if (momentum.dir > 0) {
+        if (
+          distanceResistance >=
+          C.trendRoomAtr
+        ) {
+          return finish(
+            "BUY",
+            "TREND",
+            [
+              momentum.count +
+                " کندل صعودی قوی متوالی",
+
+              "فضای " +
+                distanceResistance.toFixed(
+                  2
+                ) +
+                " ATR تا مقاومت"
+            ]
+          );
+        }
+
+        return Object.assign(
+          base,
+          {
+            blockCode:
+              "TREND_INTO_RESISTANCE",
+
+            reason:
+              "روند صعودی به مقاومت نزدیک شده است"
+          }
+        );
+      }
+
+      if (
+        distanceSupport >=
+        C.trendRoomAtr
+      ) {
+        return finish(
+          "PUT",
+          "TREND",
+          [
+            momentum.count +
+              " کندل نزولی قوی متوالی",
+
+            "فضای " +
+              distanceSupport.toFixed(
+                2
+              ) +
+              " ATR تا حمایت"
+          ]
+        );
+      }
+
+      return Object.assign(
+        base,
+        {
+          blockCode:
+            "TREND_INTO_SUPPORT",
+
+          reason:
+            "روند نزولی به حمایت نزدیک شده است"
+        }
+      );
+    }
+
+    if (regime === "squeeze") {
+      return Object.assign(
+        base,
+        {
+          blockCode:
+            "SQUEEZE_WAIT",
+
+          reason:
+            "بازار فشرده است، منتظر تعیین جهت"
+        }
+      );
+    }
+
+    if (regime === "range") {
+      return Object.assign(
+        base,
+        {
+          blockCode:
+            "RANGE_MIDDLE",
+
+          reason:
+            "قیمت در میانه بازار رنج است"
+        }
+      );
+    }
+
+    return Object.assign(
+      base,
+      {
+        blockCode:
+          "LOW_AGREEMENT",
+
+        reason:
+          "شرایط ورود کامل نشده است"
+      }
+    );
+  }
+
+  window.ASP_ENGINE = {
+    version: "2.7.0",
+
+    analyze,
+
+    minCandles: minimumCandles,
+    closedCandleCount,
+    warmupReady,
+
+    helpers: {
+      ema,
+      rsi,
+      macd,
+      atr,
+      adx,
+      bollinger,
+      ichimoku
+    }
+  };
+
+  console.log(
+    "[SabzSignal] engine v2.7.0 loaded | sabztraders"
+  );
+})();

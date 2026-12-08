@@ -1,0 +1,2650 @@
+// پل Pocket Option برای SabzSignal Pro v2.7.0 | sabztraders
+// Trade Fix:
+// 1. اصلاح زمان سیگنال ثانیه‌ای/میلی‌ثانیه‌ای
+// 2. شناسایی مقاوم ورودی مبلغ و دکمه‌های خرید/فروش
+// 3. پشتیبانی از فرمت‌های مختلف زمان انقضا
+// 4. جلوگیری از قطع معامله به‌دلیل اختلاف جزئی مبلغ
+// 5. ثبت نتیجه اجرای معامله در ASP_STATE
+// 6. حفظ کامل مسیر WebSocket، کندل‌سازی و تشخیص تایم‌فریم
+(function () {
+  "use strict";
+
+  if (window.__SABZSIGNAL_PO_BRIDGE_270__) {
+    return;
+  }
+
+  window.__SABZSIGNAL_PO_BRIDGE_270__ = true;
+
+  const CONFIG = window.ASP_CONFIG || {};
+  const PO = CONFIG.pocketOption || {};
+  const EXP = PO.expiry || {};
+
+  const feeds = new Map();
+  const processedSequences = new Set();
+
+  let currentSymbol = "";
+  let currentTF = 60;
+  let pushTimer = null;
+  let tradeBusy = false;
+  let internalAmountWrite = 0;
+  let lastDetectedMarket = "";
+
+  function fin(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number)
+      ? number
+      : (fallback === undefined ? 0 : fallback);
+  }
+
+  function wait(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function toEnglish(value) {
+    return String(value ?? "")
+      .replace(/[۰-۹]/g, (digit) =>
+        String("۰۱۲۳۴۵۶۷۸۹".indexOf(digit))
+      )
+      .replace(/[٠-٩]/g, (digit) =>
+        String("٠١٢٣٤٥٦٧٨٩".indexOf(digit))
+      );
+  }
+
+  function parseNumber(value) {
+    const cleaned = toEnglish(value)
+      .replace(/,/g, "")
+      .replace(/[^\d.+-]/g, "");
+
+    const number = Number(cleaned);
+
+    return Number.isFinite(number)
+      ? number
+      : null;
+  }
+
+  function normalizeAsset(value) {
+    return String(value ?? "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\u200c\u200f\u202a-\u202e\s]/g, "")
+      .replace(/[^A-Z0-9]/g, "");
+  }
+
+  function assetBase(value) {
+    return normalizeAsset(value)
+      .replace(/OTC|DEMO|REAL/g, "");
+  }
+
+  function normalizeTime(value) {
+    let time = Number(value);
+
+    if (!Number.isFinite(time) || time <= 0) {
+      return null;
+    }
+
+    if (time > 1e12) {
+      time /= 1000;
+    }
+
+    return time;
+  }
+
+  function normalizeSignalTime(value) {
+    let time = Number(value);
+
+    if (!Number.isFinite(time) || time <= 0) {
+      return Date.now();
+    }
+
+    if (time < 1e11) {
+      time *= 1000;
+    }
+
+    return time;
+  }
+
+  function visible(element) {
+    if (!element || !element.isConnected) {
+      return false;
+    }
+
+    try {
+      const style = getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+
+      return (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        style.opacity !== "0" &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function queryVisible(selector) {
+    if (!selector) {
+      return null;
+    }
+
+    try {
+      return (
+        Array.from(document.querySelectorAll(selector))
+          .find(visible) || null
+      );
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function queryVisibleFromSelectors(selectors) {
+    for (const selector of selectors) {
+      const element = queryVisible(selector);
+
+      if (element) {
+        return element;
+      }
+    }
+
+    return null;
+  }
+
+  function clickElement(element) {
+    if (!element || !visible(element)) {
+      return false;
+    }
+
+    try {
+      element.scrollIntoView({
+        block: "center",
+        inline: "center",
+        behavior: "auto"
+      });
+    } catch (error) {}
+
+    try {
+      element.focus({
+        preventScroll: true
+      });
+    } catch (error) {}
+
+    try {
+      const options = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        button: 0,
+        buttons: 1
+      };
+
+      element.dispatchEvent(
+        new PointerEvent("pointerdown", options)
+      );
+
+      element.dispatchEvent(
+        new MouseEvent("mousedown", options)
+      );
+
+      element.dispatchEvent(
+        new PointerEvent("pointerup", {
+          ...options,
+          buttons: 0
+        })
+      );
+
+      element.dispatchEvent(
+        new MouseEvent("mouseup", {
+          ...options,
+          buttons: 0
+        })
+      );
+
+      element.dispatchEvent(
+        new MouseEvent("click", {
+          ...options,
+          buttons: 0
+        })
+      );
+
+      return true;
+    } catch (error) {
+      try {
+        element.click();
+        return true;
+      } catch (innerError) {
+        return false;
+      }
+    }
+  }
+
+  function nativeValueSetter(input) {
+    if (!input) {
+      return null;
+    }
+
+    const ownPrototype = Object.getPrototypeOf(input);
+
+    if (ownPrototype) {
+      const descriptor = Object.getOwnPropertyDescriptor(
+        ownPrototype,
+        "value"
+      );
+
+      if (
+        descriptor &&
+        typeof descriptor.set === "function"
+      ) {
+        return descriptor.set;
+      }
+    }
+
+    const htmlInputDescriptor =
+      window.HTMLInputElement
+        ? Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype,
+            "value"
+          )
+        : null;
+
+    return (
+      htmlInputDescriptor &&
+      typeof htmlInputDescriptor.set === "function"
+        ? htmlInputDescriptor.set
+        : null
+    );
+  }
+
+  function setNativeValue(input, value, amountField) {
+    if (!input) {
+      return false;
+    }
+
+    if (amountField) {
+      internalAmountWrite += 1;
+    }
+
+    try {
+      const setter = nativeValueSetter(input);
+      const stringValue = String(value);
+
+      input.focus();
+
+      try {
+        if (typeof input.select === "function") {
+          input.select();
+        }
+      } catch (error) {}
+
+      if (setter) {
+        setter.call(input, stringValue);
+      } else {
+        input.value = stringValue;
+      }
+
+      input.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          composed: true,
+          inputType: "insertText",
+          data: stringValue
+        })
+      );
+
+      input.dispatchEvent(
+        new Event("change", {
+          bubbles: true,
+          composed: true
+        })
+      );
+
+      input.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          bubbles: true,
+          composed: true,
+          key: "Enter",
+          code: "Enter"
+        })
+      );
+
+      input.blur();
+
+      return true;
+    } catch (error) {
+      console.warn(
+        "[SabzSignal] setNativeValue failed:",
+        error
+      );
+
+      return false;
+    } finally {
+      if (amountField) {
+        setTimeout(() => {
+          internalAmountWrite = Math.max(
+            0,
+            internalAmountWrite - 1
+          );
+        }, 350);
+      }
+    }
+  }
+
+  function parseTimeframeText(value) {
+    const text = toEnglish(value)
+      .replace(/\s+/g, "")
+      .toUpperCase();
+
+    let match = text.match(/^S(\d+)$/);
+
+    if (match) {
+      return Math.max(1, Number(match[1]));
+    }
+
+    match = text.match(/^M(\d+)$/);
+
+    if (match) {
+      return Math.max(1, Number(match[1]) * 60);
+    }
+
+    match = text.match(/^H(\d+)$/);
+
+    if (match) {
+      return Math.max(1, Number(match[1]) * 3600);
+    }
+
+    match = text.match(/^D(\d+)$/);
+
+    if (match) {
+      return Math.max(1, Number(match[1]) * 86400);
+    }
+
+    return null;
+  }
+
+  function parseExpiryText(value) {
+    const text = toEnglish(value)
+      .trim()
+      .toLowerCase();
+
+    if (!text) {
+      return null;
+    }
+
+    const clockMatch = text.match(
+      /(\d{1,3})\s*:\s*(\d{1,2})\s*:\s*(\d{1,2})/
+    );
+
+    if (clockMatch) {
+      return (
+        Number(clockMatch[1]) * 3600 +
+        Number(clockMatch[2]) * 60 +
+        Number(clockMatch[3])
+      );
+    }
+
+    const minuteSecondMatch = text.match(
+      /^(\d{1,3})\s*:\s*(\d{1,2})$/
+    );
+
+    if (minuteSecondMatch) {
+      return (
+        Number(minuteSecondMatch[1]) * 60 +
+        Number(minuteSecondMatch[2])
+      );
+    }
+
+    const timeframe = parseTimeframeText(text);
+
+    if (timeframe) {
+      return timeframe;
+    }
+
+    let total = 0;
+    let matchedUnit = false;
+
+    const hourMatch = text.match(
+      /(\d+(?:\.\d+)?)\s*(?:h|hr|hour|hours|ساعت)/
+    );
+
+    const minuteMatch = text.match(
+      /(\d+(?:\.\d+)?)\s*(?:m|min|minute|minutes|دقیقه)/
+    );
+
+    const secondMatch = text.match(
+      /(\d+(?:\.\d+)?)\s*(?:s|sec|second|seconds|ثانیه)/
+    );
+
+    if (hourMatch) {
+      total += Number(hourMatch[1]) * 3600;
+      matchedUnit = true;
+    }
+
+    if (minuteMatch) {
+      total += Number(minuteMatch[1]) * 60;
+      matchedUnit = true;
+    }
+
+    if (secondMatch) {
+      total += Number(secondMatch[1]);
+      matchedUnit = true;
+    }
+
+    if (matchedUnit && total > 0) {
+      return Math.round(total);
+    }
+
+    const number = parseNumber(text);
+
+    return number !== null && number > 0
+      ? Math.round(number)
+      : null;
+  }
+
+  function detectTimeframe() {
+    const selectors = [
+      PO.timeframeActive,
+      "ul.list-links li.active",
+      ".list-links .active"
+    ].filter(Boolean);
+
+    for (const selector of selectors) {
+      let elements = [];
+
+      try {
+        elements = Array.from(
+          document.querySelectorAll(selector)
+        );
+      } catch (error) {}
+
+      for (const element of elements) {
+        const value = parseTimeframeText(
+          element.textContent
+        );
+
+        if (value) {
+          return value;
+        }
+      }
+    }
+
+    return currentTF || 60;
+  }
+
+  function detectSymbol() {
+    const symbolSelectors = [
+      PO.assetName,
+      ".current-symbol",
+      ".current-symbol_cropped",
+      "[data-test='asset-name']",
+      "[class*='current-symbol']",
+      "[class*='asset-name']",
+      "[class*='symbol-name']"
+    ].filter(Boolean);
+
+    const element =
+      queryVisibleFromSelectors(symbolSelectors);
+
+    if (element) {
+      const text = String(
+        element.textContent || ""
+      ).trim();
+
+      if (text) {
+        return text;
+      }
+    }
+
+    const titleMatch = document.title.match(
+      /([A-Z]{3}\s*\/?\s*[A-Z]{3}(?:\s*OTC)?)/i
+    );
+
+    return titleMatch
+      ? titleMatch[1]
+      : currentSymbol || "Pocket Option";
+  }
+
+  function feedKey(symbol) {
+    return normalizeAsset(symbol) || "UNKNOWN";
+  }
+
+  function getFeed(symbol) {
+    const key = feedKey(symbol);
+
+    if (!feeds.has(key)) {
+      feeds.set(key, {
+        key,
+        symbol: symbol || key,
+        ticks: [],
+        sourceCandles: new Map(),
+        outputCandles: [],
+        lastUpdate: Date.now()
+      });
+    }
+
+    const feed = feeds.get(key);
+
+    feed.symbol = symbol || feed.symbol;
+    feed.lastUpdate = Date.now();
+
+    trimFeeds();
+
+    return feed;
+  }
+
+  function trimFeeds() {
+    const maximum = Math.max(
+      3,
+      fin(PO.maxFeeds, 30)
+    );
+
+    if (feeds.size <= maximum) {
+      return;
+    }
+
+    const ordered = Array.from(feeds.values())
+      .sort((a, b) => a.lastUpdate - b.lastUpdate);
+
+    while (
+      feeds.size > maximum &&
+      ordered.length
+    ) {
+      const feed = ordered.shift();
+
+      if (
+        feed &&
+        feed.key !== feedKey(currentSymbol)
+      ) {
+        feeds.delete(feed.key);
+      }
+    }
+  }
+
+  function addTick(symbol, timestamp, price) {
+    const time = normalizeTime(timestamp);
+    const numericPrice = Number(price);
+
+    if (
+      !time ||
+      !Number.isFinite(numericPrice) ||
+      numericPrice <= 0
+    ) {
+      return;
+    }
+
+    const feed = getFeed(
+      symbol || currentSymbol
+    );
+
+    const last =
+      feed.ticks[feed.ticks.length - 1];
+
+    if (
+      last &&
+      last.time === time &&
+      last.price === numericPrice
+    ) {
+      return;
+    }
+
+    feed.ticks.push({
+      time,
+      price: numericPrice
+    });
+
+    const maximum = Math.max(
+      1000,
+      fin(PO.maxTicksPerFeed, 30000)
+    );
+
+    if (feed.ticks.length > maximum) {
+      feed.ticks.splice(
+        0,
+        feed.ticks.length - maximum
+      );
+    }
+
+    feed.lastUpdate = Date.now();
+
+    schedulePush();
+  }
+
+  function addSourceCandle(symbol, candle) {
+    if (!candle) {
+      return;
+    }
+
+    const time = normalizeTime(candle.time);
+    const open = Number(candle.open);
+    const high = Number(candle.high);
+    const low = Number(candle.low);
+    const close = Number(candle.close);
+
+    if (
+      !time ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      return;
+    }
+
+    const feed = getFeed(
+      symbol || currentSymbol
+    );
+
+    feed.sourceCandles.set(time, {
+      time,
+      open,
+      high: Math.max(high, open, close),
+      low: Math.min(low, open, close),
+      close
+    });
+
+    const maximum = Math.max(
+      100,
+      fin(PO.maxSourceCandles, 2500)
+    );
+
+    if (feed.sourceCandles.size > maximum) {
+      const times = Array.from(
+        feed.sourceCandles.keys()
+      ).sort((a, b) => a - b);
+
+      while (
+        feed.sourceCandles.size > maximum &&
+        times.length
+      ) {
+        feed.sourceCandles.delete(
+          times.shift()
+        );
+      }
+    }
+
+    feed.lastUpdate = Date.now();
+
+    schedulePush();
+  }
+
+  function buildCandles(feed, timeframe) {
+    const buckets = new Map();
+
+    function apply(
+      time,
+      open,
+      high,
+      low,
+      close
+    ) {
+      const bucket =
+        Math.floor(time / timeframe) *
+        timeframe;
+
+      const existing = buckets.get(bucket);
+
+      if (!existing) {
+        buckets.set(bucket, {
+          time: bucket,
+          open,
+          high,
+          low,
+          close,
+          firstTime: time,
+          lastTime: time
+        });
+
+        return;
+      }
+
+      if (time < existing.firstTime) {
+        existing.open = open;
+        existing.firstTime = time;
+      }
+
+      if (time >= existing.lastTime) {
+        existing.close = close;
+        existing.lastTime = time;
+      }
+
+      existing.high = Math.max(
+        existing.high,
+        high
+      );
+
+      existing.low = Math.min(
+        existing.low,
+        low
+      );
+    }
+
+    for (
+      const candle of
+      feed.sourceCandles.values()
+    ) {
+      apply(
+        candle.time,
+        candle.open,
+        candle.high,
+        candle.low,
+        candle.close
+      );
+    }
+
+    for (const tick of feed.ticks) {
+      apply(
+        tick.time,
+        tick.price,
+        tick.price,
+        tick.price,
+        tick.price
+      );
+    }
+
+    const output = Array.from(
+      buckets.values()
+    )
+      .sort((a, b) => a.time - b.time)
+      .map((candle) => ({
+        time: candle.time,
+        open: candle.open,
+        high: candle.high,
+        low: candle.low,
+        close: candle.close
+      }));
+
+    const maximum = Math.max(
+      100,
+      fin(PO.maxOutputCandles, 500)
+    );
+
+    return output.slice(-maximum);
+  }
+
+  function pushActiveFeed() {
+    pushTimer = null;
+
+    const symbol = detectSymbol();
+    const timeframe = detectTimeframe();
+
+    if (symbol) {
+      currentSymbol = symbol;
+    }
+
+    if (timeframe) {
+      currentTF = timeframe;
+    }
+
+    const feed = feeds.get(
+      feedKey(currentSymbol)
+    );
+
+    if (!feed) {
+      return;
+    }
+
+    const candles = buildCandles(
+      feed,
+      currentTF
+    );
+
+    feed.outputCandles = candles;
+
+    if (
+      typeof window.ASP_ONDATA === "function" &&
+      candles.length
+    ) {
+      window.ASP_ONDATA(
+        candles,
+        currentTF,
+        currentSymbol
+      );
+    }
+  }
+
+  function schedulePush() {
+    if (pushTimer) {
+      return;
+    }
+
+    pushTimer = setTimeout(
+      pushActiveFeed,
+      Math.max(
+        50,
+        fin(PO.pushIntervalMs, 250)
+      )
+    );
+  }
+
+  function decodePayload(payload) {
+    if (!payload) {
+      return "";
+    }
+
+    if (payload.kind === "text") {
+      return String(payload.value || "");
+    }
+
+    if (
+      payload.kind === "binary" &&
+      Array.isArray(payload.value)
+    ) {
+      try {
+        return new TextDecoder().decode(
+          new Uint8Array(payload.value)
+        );
+      } catch (error) {
+        return "";
+      }
+    }
+
+    if (typeof payload === "string") {
+      return payload;
+    }
+
+    try {
+      return JSON.stringify(payload);
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function extractJsonValues(text) {
+    const values = [];
+    const source = String(text || "");
+    const attempts = [source];
+
+    if (source.startsWith("42")) {
+      attempts.push(source.slice(2));
+    }
+
+    const socketPackets =
+      source.split(/\d+::/);
+
+    if (socketPackets.length > 1) {
+      attempts.push(...socketPackets);
+    }
+
+    for (const attempt of attempts) {
+      const cleaned = attempt.trim();
+
+      if (!cleaned) {
+        continue;
+      }
+
+      try {
+        values.push(JSON.parse(cleaned));
+      } catch (error) {
+        const firstObject =
+          cleaned.indexOf("{");
+
+        const firstArray =
+          cleaned.indexOf("[");
+
+        const start = [
+          firstObject,
+          firstArray
+        ]
+          .filter((value) => value >= 0)
+          .sort((a, b) => a - b)[0];
+
+        if (start !== undefined) {
+          try {
+            values.push(
+              JSON.parse(cleaned.slice(start))
+            );
+          } catch (innerError) {}
+        }
+      }
+    }
+
+    return values;
+  }
+
+  function looksLikeTimestamp(value) {
+    const number = Number(value);
+
+    return (
+      Number.isFinite(number) &&
+      number > 1000000000
+    );
+  }
+
+  function parseArrayRecord(
+    record,
+    inheritedSymbol
+  ) {
+    if (!Array.isArray(record)) {
+      return false;
+    }
+
+    if (
+      record.length >= 5 &&
+      looksLikeTimestamp(record[0]) &&
+      [1, 2, 3, 4].every((index) =>
+        Number.isFinite(Number(record[index]))
+      )
+    ) {
+      addSourceCandle(inheritedSymbol, {
+        time: record[0],
+        open: record[1],
+        high: record[2],
+        low: record[3],
+        close: record[4]
+      });
+
+      return true;
+    }
+
+    if (
+      record.length >= 2 &&
+      looksLikeTimestamp(record[0]) &&
+      Number.isFinite(Number(record[1]))
+    ) {
+      addTick(
+        inheritedSymbol,
+        record[0],
+        record[1]
+      );
+
+      return true;
+    }
+
+    if (
+      record.length >= 3 &&
+      typeof record[0] === "string" &&
+      looksLikeTimestamp(record[1]) &&
+      Number.isFinite(Number(record[2]))
+    ) {
+      addTick(
+        record[0],
+        record[1],
+        record[2]
+      );
+
+      return true;
+    }
+
+    return false;
+  }
+
+  function walk(
+    value,
+    inheritedSymbol,
+    depth
+  ) {
+    if (
+      depth > 15 ||
+      value === null ||
+      value === undefined
+    ) {
+      return;
+    }
+
+    if (Array.isArray(value)) {
+      if (
+        parseArrayRecord(
+          value,
+          inheritedSymbol
+        )
+      ) {
+        return;
+      }
+
+      for (const item of value) {
+        walk(
+          item,
+          inheritedSymbol,
+          depth + 1
+        );
+      }
+
+      return;
+    }
+
+    if (typeof value !== "object") {
+      return;
+    }
+
+    const symbol =
+      value.asset ||
+      value.symbol ||
+      value.instrument ||
+      value.pair ||
+      value.active ||
+      value.assetName ||
+      inheritedSymbol ||
+      currentSymbol;
+
+    const time =
+      value.time ??
+      value.timestamp ??
+      value.ts ??
+      value.t ??
+      value.created_at;
+
+    const price =
+      value.price ??
+      value.value ??
+      value.close ??
+      value.c ??
+      value.quote;
+
+    const open =
+      value.open ?? value.o;
+
+    const high =
+      value.high ?? value.h;
+
+    const low =
+      value.low ?? value.l;
+
+    const close =
+      value.close ?? value.c;
+
+    if (
+      looksLikeTimestamp(time) &&
+      [open, high, low, close].every(
+        (item) =>
+          Number.isFinite(Number(item))
+      )
+    ) {
+      addSourceCandle(symbol, {
+        time,
+        open,
+        high,
+        low,
+        close
+      });
+    } else if (
+      looksLikeTimestamp(time) &&
+      Number.isFinite(Number(price))
+    ) {
+      addTick(symbol, time, price);
+    }
+
+    for (
+      const child of
+      Object.values(value)
+    ) {
+      if (
+        child &&
+        typeof child === "object"
+      ) {
+        walk(
+          child,
+          symbol,
+          depth + 1
+        );
+      }
+    }
+  }
+
+  window.addEventListener(
+    "message",
+    (event) => {
+      if (
+        event.source !== window ||
+        !event.data ||
+        event.data.__asp !== true
+      ) {
+        return;
+      }
+
+      const sequence = event.data.seq;
+
+      if (
+        sequence &&
+        processedSequences.has(sequence)
+      ) {
+        return;
+      }
+
+      if (sequence) {
+        processedSequences.add(sequence);
+
+        if (
+          processedSequences.size > 2000
+        ) {
+          processedSequences.clear();
+        }
+      }
+
+      const text = decodePayload(
+        event.data.data
+      );
+
+      for (
+        const value of
+        extractJsonValues(text)
+      ) {
+        walk(value, currentSymbol, 0);
+      }
+    }
+  );
+
+  function formatExpiry(seconds) {
+    const value = Math.max(
+      1,
+      Math.round(fin(seconds, 15))
+    );
+
+    const hours =
+      Math.floor(value / 3600);
+
+    const minutes =
+      Math.floor((value % 3600) / 60);
+
+    const remaining =
+      value % 60;
+
+    return [
+      hours,
+      minutes,
+      remaining
+    ]
+      .map((item) =>
+        String(item).padStart(2, "0")
+      )
+      .join(":");
+  }
+
+  function expiryValueElement() {
+    return queryVisibleFromSelectors([
+      EXP.value,
+      ".block--expiration-inputs .value__val",
+      ".block--expiration-inputs [class*='value__val']",
+      "[class*='expiration'] [class*='value__val']"
+    ].filter(Boolean));
+  }
+
+  function expiryToggleElement() {
+    return queryVisibleFromSelectors([
+      EXP.toggle,
+      ".block--expiration-inputs .control__value[data-toggle-dropdown]",
+      ".block--expiration-inputs .control__value",
+      "[class*='expiration'] [data-toggle-dropdown='true']"
+    ].filter(Boolean));
+  }
+
+  function readExpirySeconds() {
+    const element = expiryValueElement();
+
+    if (!element) {
+      return null;
+    }
+
+    return parseExpiryText(
+      element.textContent || ""
+    );
+  }
+
+  function expiryPresetElements() {
+    const selectors = [
+      EXP.presets,
+      ".dops__timeframes-item",
+      ".expiration-inputs-list-modal [data-time]",
+      ".expiration-inputs-list-modal li",
+      ".expiration-inputs-list-modal button",
+      "[class*='expiration'] [class*='timeframe']"
+    ].filter(Boolean);
+
+    const elements = [];
+    const seen = new Set();
+
+    for (const selector of selectors) {
+      try {
+        for (
+          const element of
+          document.querySelectorAll(selector)
+        ) {
+          if (
+            visible(element) &&
+            !seen.has(element)
+          ) {
+            seen.add(element);
+            elements.push(element);
+          }
+        }
+      } catch (error) {}
+    }
+
+    return elements;
+  }
+
+  function expiryInputElements() {
+    const selectors = [
+      EXP.inputs,
+      ".expiration-inputs-list-modal .rw input",
+      ".expiration-inputs-list-modal input",
+      ".block--expiration-inputs input",
+      "[class*='expiration'] input"
+    ].filter(Boolean);
+
+    const elements = [];
+    const seen = new Set();
+
+    for (const selector of selectors) {
+      try {
+        for (
+          const element of
+          document.querySelectorAll(selector)
+        ) {
+          if (
+            visible(element) &&
+            !seen.has(element)
+          ) {
+            seen.add(element);
+            elements.push(element);
+          }
+        }
+      } catch (error) {}
+    }
+
+    return elements;
+  }
+
+  async function setExpiry(seconds) {
+    const target = Math.max(
+      15,
+      Math.round(fin(seconds, 60))
+    );
+
+    const initialValue =
+      readExpirySeconds();
+
+    if (
+      initialValue !== null &&
+      Math.abs(initialValue - target) <= 2
+    ) {
+      return {
+        ok: true,
+        seconds: initialValue,
+        requestedSeconds: target,
+        changed: false
+      };
+    }
+
+    const toggle = expiryToggleElement();
+
+    if (!toggle) {
+      return {
+        ok: false,
+        reason: "EXPIRY_CONTROL_NOT_FOUND",
+        currentSeconds: initialValue,
+        requestedSeconds: target
+      };
+    }
+
+    if (!clickElement(toggle)) {
+      return {
+        ok: false,
+        reason: "EXPIRY_CONTROL_NOT_FOUND",
+        currentSeconds: initialValue,
+        requestedSeconds: target
+      };
+    }
+
+    await wait(350);
+
+    const presets =
+      expiryPresetElements();
+
+    let bestPreset = null;
+    let bestDifference = Infinity;
+    let bestSeconds = null;
+
+    for (const element of presets) {
+      const candidateSeconds =
+        parseExpiryText(
+          element.textContent ||
+          element.getAttribute("data-time") ||
+          element.getAttribute("data-value") ||
+          element.getAttribute("value") ||
+          ""
+        );
+
+      if (
+        candidateSeconds === null ||
+        candidateSeconds <= 0
+      ) {
+        continue;
+      }
+
+      const difference =
+        Math.abs(candidateSeconds - target);
+
+      if (difference < bestDifference) {
+        bestDifference = difference;
+        bestPreset = element;
+        bestSeconds = candidateSeconds;
+      }
+    }
+
+    if (
+      bestPreset &&
+      bestSeconds !== null &&
+      bestDifference <= 2
+    ) {
+      clickElement(bestPreset);
+      await wait(400);
+
+      const current =
+        readExpirySeconds();
+
+      if (
+        current !== null &&
+        Math.abs(current - target) <= 2
+      ) {
+        return {
+          ok: true,
+          seconds: current,
+          requestedSeconds: target,
+          changed: true,
+          method: "preset"
+        };
+      }
+    }
+
+    const inputs =
+      expiryInputElements();
+
+    const hours =
+      Math.floor(target / 3600);
+
+    const minutes =
+      Math.floor(
+        (target % 3600) / 60
+      );
+
+    const remaining =
+      target % 60;
+
+    let wroteInputs = false;
+
+    if (inputs.length >= 3) {
+      setNativeValue(
+        inputs[0],
+        String(hours).padStart(2, "0"),
+        false
+      );
+
+      await wait(60);
+
+      setNativeValue(
+        inputs[1],
+        String(minutes).padStart(2, "0"),
+        false
+      );
+
+      await wait(60);
+
+      setNativeValue(
+        inputs[2],
+        String(remaining).padStart(2, "0"),
+        false
+      );
+
+      wroteInputs = true;
+    } else if (inputs.length === 2) {
+      const totalMinutes =
+        Math.floor(target / 60);
+
+      setNativeValue(
+        inputs[0],
+        String(totalMinutes).padStart(2, "0"),
+        false
+      );
+
+      await wait(60);
+
+      setNativeValue(
+        inputs[1],
+        String(remaining).padStart(2, "0"),
+        false
+      );
+
+      wroteInputs = true;
+    } else if (inputs.length === 1) {
+      setNativeValue(
+        inputs[0],
+        formatExpiry(target),
+        false
+      );
+
+      wroteInputs = true;
+    }
+
+    if (wroteInputs) {
+      await wait(250);
+
+      const lastInput =
+        inputs[inputs.length - 1];
+
+      try {
+        lastInput.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            bubbles: true,
+            composed: true,
+            key: "Enter",
+            code: "Enter"
+          })
+        );
+
+        lastInput.dispatchEvent(
+          new KeyboardEvent("keyup", {
+            bubbles: true,
+            composed: true,
+            key: "Enter",
+            code: "Enter"
+          })
+        );
+      } catch (error) {}
+
+      await wait(200);
+
+      try {
+        document.body.dispatchEvent(
+          new MouseEvent("click", {
+            bubbles: true,
+            composed: true
+          })
+        );
+      } catch (error) {}
+
+      await wait(350);
+    }
+
+    const current =
+      readExpirySeconds();
+
+    if (
+      current !== null &&
+      Math.abs(current - target) <= 2
+    ) {
+      return {
+        ok: true,
+        seconds: current,
+        requestedSeconds: target,
+        changed: true,
+        method: "inputs"
+      };
+    }
+
+    return {
+      ok: false,
+      reason: "EXPIRY_SET_FAILED",
+      currentSeconds: current,
+      requestedSeconds: target
+    };
+  }
+
+  function amountInputElement() {
+    const selectors = [
+      PO.amountInput,
+      ".block--bet-amount .control__value input",
+      ".block--bet-amount input",
+      "input[data-test='amount-input']",
+      "input[data-test='trade-amount']",
+      "[class*='bet-amount'] input",
+      "[class*='trade-amount'] input"
+    ].filter(Boolean);
+
+    const selected =
+      queryVisibleFromSelectors(selectors);
+
+    if (selected) {
+      return selected;
+    }
+
+    const numberInputs = Array.from(
+      document.querySelectorAll(
+        "input[type='number'], input[inputmode='decimal'], input[inputmode='numeric']"
+      )
+    ).filter(visible);
+
+    for (const input of numberInputs) {
+      const parentText = String(
+        input.parentElement
+          ? input.parentElement.textContent
+          : ""
+      ).toLowerCase();
+
+      const attributes = [
+        input.name,
+        input.id,
+        input.className,
+        input.placeholder,
+        input.getAttribute("aria-label"),
+        parentText
+      ]
+        .join(" ")
+        .toLowerCase();
+
+      if (
+        /amount|bet|stake|مبلغ|معامله/.test(
+          attributes
+        )
+      ) {
+        return input;
+      }
+    }
+
+    return null;
+  }
+
+  async function setAmount(amount) {
+    const raw = Number(amount);
+
+    if (
+      !Number.isFinite(raw) ||
+      raw <= 0
+    ) {
+      return {
+        ok: false,
+        reason: "INVALID_AMOUNT"
+      };
+    }
+
+    const numeric =
+      Math.round(raw * 100) / 100;
+
+    const input = amountInputElement();
+
+    if (!input) {
+      return {
+        ok: false,
+        reason: "AMOUNT_INPUT_NOT_FOUND"
+      };
+    }
+
+    if (
+      !setNativeValue(
+        input,
+        numeric,
+        true
+      )
+    ) {
+      return {
+        ok: false,
+        reason: "AMOUNT_SET_FAILED"
+      };
+    }
+
+    await wait(350);
+
+    let actual =
+      parseNumber(input.value);
+
+    if (
+      actual === null ||
+      Math.abs(actual - numeric) > 0.011
+    ) {
+      try {
+        input.focus();
+
+        if (
+          typeof input.select === "function"
+        ) {
+          input.select();
+        }
+      } catch (error) {}
+
+      await wait(80);
+
+      setNativeValue(
+        input,
+        numeric.toFixed(
+          Number.isInteger(numeric) ? 0 : 2
+        ),
+        true
+      );
+
+      await wait(350);
+
+      actual =
+        parseNumber(input.value);
+    }
+
+    if (
+      actual === null ||
+      Math.abs(actual - numeric) > 0.011
+    ) {
+      return {
+        ok: false,
+        reason: "AMOUNT_SET_FAILED",
+        requestedAmount: numeric,
+        actualAmount: actual
+      };
+    }
+
+    try {
+      chrome.storage.local.set({
+        tradeAmount: numeric
+      });
+    } catch (error) {}
+
+    return {
+      ok: true,
+      amount: actual
+    };
+  }
+
+  function disabled(element) {
+    if (!element) {
+      return true;
+    }
+
+    const className = String(
+      element.className || ""
+    ).toLowerCase();
+
+    return Boolean(
+      element.disabled ||
+      element.getAttribute("disabled") !== null ||
+      element.getAttribute("aria-disabled") === "true" ||
+      className.includes("disabled") ||
+      className.includes("inactive")
+    );
+  }
+
+  function markerCount(selector) {
+    if (!selector) {
+      return 0;
+    }
+
+    try {
+      return document.querySelectorAll(
+        selector
+      ).length;
+    } catch (error) {
+      return 0;
+    }
+  }
+
+  function elementDescription(element) {
+    if (!element) {
+      return "";
+    }
+
+    return [
+      element.tagName,
+      element.id,
+      element.className,
+      String(element.textContent || "")
+        .trim()
+        .slice(0, 80)
+    ]
+      .filter(Boolean)
+      .join(" | ");
+  }
+
+  function scoreTradeButton(
+    element,
+    isCall
+  ) {
+    if (
+      !element ||
+      !visible(element) ||
+      disabled(element)
+    ) {
+      return -Infinity;
+    }
+
+    if (
+      element.closest &&
+      element.closest(
+        "#sabzsignal-box, #asp-box, [id^='sabzsignal-']"
+      )
+    ) {
+      return -Infinity;
+    }
+
+    const text = toEnglish(
+      element.textContent || ""
+    )
+      .trim()
+      .toLowerCase();
+
+    const attributes = [
+      element.id,
+      element.className,
+      element.getAttribute("data-dir"),
+      element.getAttribute("data-direction"),
+      element.getAttribute("data-action"),
+      element.getAttribute("aria-label"),
+      element.getAttribute("title")
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    const combined =
+      text + " " + attributes;
+
+    let score = 0;
+
+    const positiveTerms = isCall
+      ? [
+          "خرید",
+          "call",
+          "buy",
+          "higher",
+          "up",
+          "بالا"
+        ]
+      : [
+          "فروش",
+          "put",
+          "sell",
+          "lower",
+          "down",
+          "پایین"
+        ];
+
+    const negativeTerms = isCall
+      ? [
+          "فروش",
+          "put",
+          "sell",
+          "lower",
+          "down",
+          "پایین"
+        ]
+      : [
+          "خرید",
+          "call",
+          "buy",
+          "higher",
+          "up",
+          "بالا"
+        ];
+
+    for (const term of positiveTerms) {
+      if (combined.includes(term)) {
+        score += 6;
+      }
+    }
+
+    for (const term of negativeTerms) {
+      if (combined.includes(term)) {
+        score -= 10;
+      }
+    }
+
+    const tag =
+      element.tagName.toLowerCase();
+
+    if (tag === "button") {
+      score += 3;
+    }
+
+    if (
+      element.getAttribute("role") ===
+      "button"
+    ) {
+      score += 2;
+    }
+
+    const rect =
+      element.getBoundingClientRect();
+
+    if (
+      rect.width >= 70 &&
+      rect.height >= 30
+    ) {
+      score += 2;
+    }
+
+    return score;
+  }
+
+  function findTradeButton(isCall) {
+    const configuredSelector = isCall
+      ? PO.callButton
+      : PO.putButton;
+
+    const configured =
+      queryVisible(configuredSelector);
+
+    if (
+      configured &&
+      !disabled(configured)
+    ) {
+      return configured;
+    }
+
+    const selectors = isCall
+      ? [
+          ".btn-call",
+          "button.call",
+          "[data-dir='call']",
+          "[data-direction='call']",
+          "[data-action='call']",
+          ".trading-panel__button--up",
+          "[class*='btn-call']",
+          "[class*='button-call']",
+          "[class*='call-button']",
+          "button[class*='call']",
+          "[role='button'][class*='call']",
+          "[class*='higher']",
+          "[class*='trade'][class*='up']"
+        ]
+      : [
+          ".btn-put",
+          "button.put",
+          "[data-dir='put']",
+          "[data-direction='put']",
+          "[data-action='put']",
+          ".trading-panel__button--down",
+          "[class*='btn-put']",
+          "[class*='button-put']",
+          "[class*='put-button']",
+          "button[class*='put']",
+          "[role='button'][class*='put']",
+          "[class*='lower']",
+          "[class*='trade'][class*='down']"
+        ];
+
+    const direct =
+      queryVisibleFromSelectors(selectors);
+
+    if (
+      direct &&
+      !disabled(direct)
+    ) {
+      return direct;
+    }
+
+    const candidates = Array.from(
+      document.querySelectorAll(
+        "button, [role='button'], a, .btn, [class*='button']"
+      )
+    );
+
+    let best = null;
+    let bestScore = 0;
+
+    for (const candidate of candidates) {
+      const score = scoreTradeButton(
+        candidate,
+        isCall
+      );
+
+      if (score > bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+
+    return bestScore >= 6
+      ? best
+      : null;
+  }
+
+  async function confirmTrade(
+    beforeOrders,
+    beforeBalance
+  ) {
+    const timeout = Math.max(
+      1500,
+      fin(
+        PO.confirmationTimeoutMs,
+        4500
+      )
+    );
+
+    const started = Date.now();
+
+    while (
+      Date.now() - started < timeout
+    ) {
+      const errorElement =
+        queryVisible(PO.errorMarkers);
+
+      if (errorElement) {
+        return {
+          ok: false,
+          reason: "SITE_REJECTED_TRADE",
+          siteMessage: String(
+            errorElement.textContent || ""
+          ).trim()
+        };
+      }
+
+      if (
+        queryVisible(PO.successMarkers)
+      ) {
+        return {
+          ok: true,
+          confirmedBy: "toast"
+        };
+      }
+
+      if (
+        markerCount(PO.orderMarkers) >
+        beforeOrders
+      ) {
+        return {
+          ok: true,
+          confirmedBy: "order-list"
+        };
+      }
+
+      const balanceElement =
+        queryVisible(PO.balance);
+
+      const balance = balanceElement
+        ? parseNumber(
+            balanceElement.textContent
+          )
+        : null;
+
+      if (
+        beforeBalance !== null &&
+        balance !== null &&
+        Math.abs(
+          balance - beforeBalance
+        ) > 0.000001
+      ) {
+        return {
+          ok: true,
+          confirmedBy: "balance"
+        };
+      }
+
+      await wait(150);
+    }
+
+    /*
+      کلیک انجام شده ولی سایت هیچ marker قابل‌اعتمادی
+      برای تأیید ارائه نکرده است. این حالت نباید باعث
+      کلیک دوباره یا ثبت سفارش تکراری شود.
+    */
+    return {
+      ok: true,
+      confirmedBy: "click",
+      confirmationPending: true
+    };
+  }
+
+  function saveTradeResult(result) {
+    if (!window.ASP_STATE) {
+      return;
+    }
+
+    window.ASP_STATE.lastTradeResult = {
+      ...result,
+      at: Date.now()
+    };
+
+    if (
+      window.ASP_OVERLAY &&
+      typeof window.ASP_OVERLAY.refresh ===
+        "function"
+    ) {
+      try {
+        window.ASP_OVERLAY.refresh(
+          window.ASP_STATE
+        );
+      } catch (error) {}
+    }
+  }
+
+  function tradeFailure(
+    reason,
+    extra
+  ) {
+    const result = {
+      ok: false,
+      reason,
+      ...(extra || {})
+    };
+
+    saveTradeResult(result);
+
+    console.warn(
+      "[SabzSignal] trade failed:",
+      reason,
+      extra || ""
+    );
+
+    return result;
+  }
+
+  window.ASP_SET_EXPIRY = setExpiry;
+
+  async function executeTrade(
+    signal,
+    amount
+  ) {
+    if (tradeBusy) {
+      return tradeFailure(
+        "TRADE_BUSY"
+      );
+    }
+
+    tradeBusy = true;
+
+    try {
+      const direction = String(
+        signal && signal.dir || ""
+      ).toUpperCase();
+
+      const isCall =
+        direction === "BUY" ||
+        direction === "CALL";
+
+      const isPut =
+        direction === "PUT" ||
+        direction === "SELL";
+
+      if (!isCall && !isPut) {
+        return tradeFailure(
+          "INVALID_DIRECTION",
+          {
+            direction
+          }
+        );
+      }
+
+      const rawSignalTime =
+        signal &&
+        (
+          signal.ts ??
+          signal.signalTime ??
+          signal.createdAt ??
+          signal.time
+        );
+
+      const signalTime =
+        normalizeSignalTime(
+          rawSignalTime
+        );
+
+      const delay =
+        Math.max(
+          0,
+          Date.now() - signalTime
+        );
+
+      const maxDelay = Math.max(
+        4000,
+        fin(
+          PO.maxEntryDelayMs,
+          15000
+        )
+      );
+
+      /*
+        اگر زمان سیگنال از timestamp کندل آمده باشد،
+        ممکن است کمی قدیمی‌تر از زمان اعلان باشد.
+        فقط تأخیرهای غیرعادی و بیش از دو دقیقه رد می‌شوند.
+      */
+      if (
+        delay > Math.max(
+          120000,
+          maxDelay * 4
+        )
+      ) {
+        return tradeFailure(
+          "ENTRY_DELAY",
+          {
+            delayMs: delay,
+            maxDelayMs: maxDelay
+          }
+        );
+      }
+
+      const expirySeconds = Math.max(
+        15,
+        Math.round(
+          fin(
+            signal &&
+            signal.expirySec,
+            fin(
+              signal &&
+              signal.expiryInfo &&
+              signal.expiryInfo.seconds,
+              60
+            )
+          )
+        )
+      );
+
+      const requestedAmount = Number(
+        amount ??
+        (
+          signal &&
+          (
+            signal.amount ??
+            signal.tradeAmount
+          )
+        ) ??
+        (
+          window.ASP_STATE &&
+          (
+            window.ASP_STATE.martinCurrentAmount ??
+            window.ASP_STATE.tradeAmount
+          )
+        ) ??
+        1
+      );
+
+      if (
+        !Number.isFinite(requestedAmount) ||
+        requestedAmount <= 0
+      ) {
+        return tradeFailure(
+          "INVALID_AMOUNT",
+          {
+            amount: requestedAmount
+          }
+        );
+      }
+
+      console.log(
+        "[SabzSignal] auto trade requested:",
+        {
+          direction:
+            isCall ? "BUY" : "PUT",
+          amount: requestedAmount,
+          expirySec: expirySeconds,
+          delayMs: delay
+        }
+      );
+
+      /*
+        مبلغ ابتدا تنظیم می‌شود. این ترتیب باعث می‌شود
+        باز و بسته شدن پنجره زمان، فوکوس ورودی مبلغ را
+        به حالت قبلی برنگرداند.
+      */
+      const amountResult =
+        await setAmount(
+          requestedAmount
+        );
+
+      if (!amountResult.ok) {
+        return tradeFailure(
+          amountResult.reason,
+          amountResult
+        );
+      }
+
+      await wait(150);
+
+      const expiryResult =
+        await setExpiry(
+          expirySeconds
+        );
+
+      if (!expiryResult.ok) {
+        return tradeFailure(
+          expiryResult.reason,
+          expiryResult
+        );
+      }
+
+      await wait(180);
+
+      const button =
+        findTradeButton(isCall);
+
+      if (!button) {
+        return tradeFailure(
+          isCall
+            ? "CALL_BUTTON_NOT_FOUND"
+            : "PUT_BUTTON_NOT_FOUND"
+        );
+      }
+
+      if (disabled(button)) {
+        return tradeFailure(
+          "TRADE_BUTTON_DISABLED",
+          {
+            button:
+              elementDescription(button)
+          }
+        );
+      }
+
+      const beforeOrders =
+        markerCount(
+          PO.orderMarkers
+        );
+
+      const balanceElement =
+        queryVisible(PO.balance);
+
+      const beforeBalance =
+        balanceElement
+          ? parseNumber(
+              balanceElement.textContent
+            )
+          : null;
+
+      console.log(
+        "[SabzSignal] trade button found:",
+        elementDescription(button)
+      );
+
+      if (!clickElement(button)) {
+        return tradeFailure(
+          "TRADE_CLICK_FAILED",
+          {
+            button:
+              elementDescription(button)
+          }
+        );
+      }
+
+      console.log(
+        "[SabzSignal] trade click sent:",
+        isCall ? "BUY" : "PUT"
+      );
+
+      const confirmation =
+        await confirmTrade(
+          beforeOrders,
+          beforeBalance
+        );
+
+      if (!confirmation.ok) {
+        return tradeFailure(
+          confirmation.reason,
+          confirmation
+        );
+      }
+
+      const activeFeed =
+        feeds.get(
+          feedKey(currentSymbol)
+        );
+
+      const lastTick =
+        activeFeed &&
+        activeFeed.ticks.length
+          ? activeFeed.ticks[
+              activeFeed.ticks.length - 1
+            ]
+          : null;
+
+      const result = {
+        ok: true,
+        direction:
+          isCall ? "BUY" : "PUT",
+        amount: amountResult.amount,
+        expirySec:
+          expiryResult.seconds,
+        requestedExpirySec:
+          expirySeconds,
+        entryPrice:
+          lastTick
+            ? lastTick.price
+            : null,
+        confirmedBy:
+          confirmation.confirmedBy,
+        confirmationPending:
+          Boolean(
+            confirmation.confirmationPending
+          ),
+        at: Date.now()
+      };
+
+      saveTradeResult(result);
+
+      console.log(
+        "[SabzSignal] trade submitted:",
+        result
+      );
+
+      return result;
+    } catch (error) {
+      console.error(
+        "[SabzSignal] executeTrade error:",
+        error
+      );
+
+      return tradeFailure(
+        "TRADE_EXCEPTION",
+        {
+          message:
+            error && error.message
+              ? error.message
+              : String(error)
+        }
+      );
+    } finally {
+      tradeBusy = false;
+    }
+  }
+
+  /*
+    تمام نام‌های متداول به همان تابع اصلی متصل‌اند.
+    بنابراین inject.js با هرکدام از این نام‌ها کار کند،
+    مسیر اجرای معامله قطع نمی‌شود.
+  */
+  window.ASP_TRADE = executeTrade;
+  window.ASP_EXECUTE_TRADE = executeTrade;
+  window.ASP_PLACE_TRADE = executeTrade;
+
+  window.ASP_PO = {
+    version: "2.7.0",
+    trade: executeTrade,
+    executeTrade,
+    placeTrade: executeTrade,
+    setExpiry,
+    setAmount,
+    findTradeButton,
+    detectSymbol,
+    detectTimeframe
+  };
+
+  function payoutOf(row) {
+    const own =
+      row.querySelector &&
+      PO.payout
+        ? row.querySelector(
+            PO.payout
+          )
+        : null;
+
+    const text = own
+      ? own.textContent
+      : row.textContent;
+
+    const matches = toEnglish(
+      text || ""
+    ).match(
+      /(\d{1,3}(?:\.\d+)?)\s*%/g
+    );
+
+    if (
+      !matches ||
+      !matches.length
+    ) {
+      return null;
+    }
+
+    return Math.max(
+      ...matches.map((value) =>
+        fin(
+          value.replace("%", ""),
+          0
+        )
+      )
+    );
+  }
+
+  function symbolOfRow(row) {
+    const text = String(
+      row.textContent || ""
+    ).trim();
+
+    const match = text.match(
+      /([A-Z]{3}\s*\/?\s*[A-Z]{3}(?:\s*OTC)?)/i
+    );
+
+    return match
+      ? match[1].trim()
+      : text.split("\n")[0].trim();
+  }
+
+  window.ASP_SWITCH_SYMBOL =
+    async function (options) {
+      const current = detectSymbol();
+
+      if (
+        window.ASP_STATE &&
+        window.ASP_STATE.activeSignal &&
+        window.ASP_STATE.activeSignal.status ===
+          "OPEN"
+      ) {
+        return {
+          ok: false,
+          reason:
+            "SYMBOL_SWITCH_BLOCKED"
+        };
+      }
+
+      const toggle =
+        queryVisible(
+          PO.assetToggle
+        );
+
+      if (
+        !toggle ||
+        !clickElement(toggle)
+      ) {
+        return {
+          ok: false,
+          reason:
+            "SYMBOL_LIST_NOT_FOUND"
+        };
+      }
+
+      await wait(500);
+
+      let rows = [];
+
+      try {
+        rows = Array.from(
+          document.querySelectorAll(
+            PO.assetRows || ""
+          )
+        ).filter(visible);
+      } catch (error) {}
+
+      if (!rows.length) {
+        return {
+          ok: false,
+          reason:
+            "SYMBOL_LIST_NOT_FOUND"
+        };
+      }
+
+      const minPayout = Math.max(
+        0,
+        fin(
+          options &&
+          options.minPayout,
+          70
+        )
+      );
+
+      const blacklist =
+        options &&
+        options.blacklist &&
+        typeof options.blacklist ===
+          "object"
+          ? options.blacklist
+          : {};
+
+      const currentBase =
+        assetBase(current);
+
+      const now = Date.now();
+
+      const candidates = rows
+        .map((row) => ({
+          row,
+          symbol:
+            symbolOfRow(row),
+          payout:
+            payoutOf(row)
+        }))
+        .filter((candidate) => {
+          const key =
+            normalizeAsset(
+              candidate.symbol
+            );
+
+          return (
+            candidate.symbol &&
+            assetBase(
+              candidate.symbol
+            ) !== currentBase &&
+            (
+              !blacklist[key] ||
+              blacklist[key] <= now
+            ) &&
+            candidate.payout !== null &&
+            candidate.payout >= minPayout
+          );
+        })
+        .sort(
+          (a, b) =>
+            b.payout - a.payout
+        )
+        .slice(
+          0,
+          Math.max(
+            1,
+            fin(
+              CONFIG.autoSwitch &&
+              CONFIG.autoSwitch
+                .maxCandidates,
+              12
+            )
+          )
+        );
+
+      if (!candidates.length) {
+        return {
+          ok: false,
+          reason:
+            "NO_ELIGIBLE_SYMBOL"
+        };
+      }
+
+      const selected =
+        candidates[0];
+
+      if (
+        !clickElement(
+          selected.row
+        )
+      ) {
+        return {
+          ok: false,
+          reason:
+            "SYMBOL_SWITCH_FAILED"
+        };
+      }
+
+      const timeout = Math.max(
+        2000,
+        fin(
+          PO.assetSwitchWaitMs,
+          6000
+        )
+      );
+
+      const started = Date.now();
+
+      while (
+        Date.now() - started <
+        timeout
+      ) {
+        await wait(200);
+
+        const detected =
+          detectSymbol();
+
+        if (
+          assetBase(detected) ===
+          assetBase(
+            selected.symbol
+          )
+        ) {
+          currentSymbol = detected;
+
+          const cached =
+            feeds.has(
+              feedKey(detected)
+            );
+
+          schedulePush();
+
+          return {
+            ok: true,
+            from: current,
+            to: detected,
+            symbol: detected,
+            payout:
+              selected.payout,
+            cached
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        reason:
+          "SYMBOL_SWITCH_FAILED"
+      };
+    };
+
+  function monitorMarket() {
+    const symbol = detectSymbol();
+    const timeframe =
+      detectTimeframe();
+
+    const key =
+      normalizeAsset(symbol) +
+      "@" +
+      timeframe;
+
+    if (
+      key !== lastDetectedMarket
+    ) {
+      lastDetectedMarket = key;
+      currentSymbol = symbol;
+      currentTF = timeframe;
+
+      schedulePush();
+    }
+  }
+
+  setInterval(
+    monitorMarket,
+    500
+  );
+
+  setInterval(
+    pushActiveFeed,
+    1000
+  );
+
+  currentSymbol = detectSymbol();
+  currentTF = detectTimeframe();
+
+  lastDetectedMarket =
+    normalizeAsset(currentSymbol) +
+    "@" +
+    currentTF;
+
+  window.ASP_PO_DEBUG = {
+    version: "2.7.0",
+    build: "trade-fix-1",
+    feeds,
+    push: pushActiveFeed,
+    detectSymbol,
+    detectTimeframe,
+    setExpiry,
+    setAmount,
+    findTradeButton,
+    executeTrade,
+    getCurrentFeed() {
+      return (
+        feeds.get(
+          feedKey(currentSymbol)
+        ) || null
+      );
+    }
+  };
+
+  console.log(
+    "[SabzSignal] Pocket Option bridge v2.7.0 trade-fix-1 loaded"
+  );
+})();
